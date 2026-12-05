@@ -522,11 +522,7 @@ class OttProviderController extends Controller
             $finalAppUrl = trim((string) ($links['app_url'] ?? $finalUrl));
             $accountInfo = OttSyncService::getPlatformAccessCredentials($rawProvider);
 
-            $targetDir = '/home/server01/MediaImporter';
-            if (!File::isDirectory($targetDir)) {
-                File::makeDirectory($targetDir, 0777, true, true);
-            }
-
+            $targetDir = rtrim((string) env('MEDIA_IMPORTER_DIR', '/home/server01/MediaImporter'), '/');
             $jsonData = [
                 'url'      => $finalUrl,
                 'email'    => $accountInfo['username'] ?? '',
@@ -535,13 +531,30 @@ class OttProviderController extends Controller
                 'title'    => $title,
             ];
 
-            File::put(
-                $targetDir . '/datos.json',
-                json_encode($jsonData, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
-            );
+            $datosSaved = false;
+            $datosPath = $targetDir . '/datos.json';
+            try {
+                if (!File::isDirectory($targetDir)) {
+                    @mkdir($targetDir, 0777, true);
+                }
+
+                if (File::isDirectory($targetDir) && is_writable($targetDir)) {
+                    File::put(
+                        $datosPath,
+                        json_encode($jsonData, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
+                    );
+                    $datosSaved = true;
+                } else {
+                    Log::warning("Directorio MediaImporter no existe o no tiene permisos de escritura dentro del contenedor: {$targetDir}");
+                }
+            } catch (\Throwable $ioEx) {
+                Log::warning("No se pudo escribir {$datosPath}: " . $ioEx->getMessage());
+            }
 
             return response()->json([
                 'success'        => true,
+                'datos_saved'    => $datosSaved,
+                'datos_path'     => $datosPath,
                 'title'          => $title,
                 'media_type'     => $mediaType,
                 'provider'       => $accountInfo['provider'],
