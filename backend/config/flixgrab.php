@@ -11,6 +11,7 @@ return [
     */
 
     'daemon_url' => env('FLIXGRAB_DAEMON_URL', 'http://127.0.0.1:8001'),
+    'daemon_secret' => env('FLIXGRAB_DAEMON_SECRET', ''),
     'timeout' => (int) env('FLIXGRAB_TIMEOUT', 15),
     'max_concurrent_downloads' => (int) env('FLIXGRAB_MAX_CONCURRENT', 3),
     'min_free_space_mb' => (int) env('FLIXGRAB_MIN_FREE_SPACE_MB', 500),

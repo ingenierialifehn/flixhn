@@ -425,3 +425,215 @@ def create_download_task(
     finally:
         cursor.close()
         conn.close()
+
+
+# =========================================================================
+# Operaciones para la tabla `download_jobs` (Ejecución inmediata FlixGrab)
+# =========================================================================
+
+def _normalize_download_job_row(row: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not row:
+        return None
+    if isinstance(row.get("metadata"), str):
+        try:
+            row["metadata"] = json.loads(row["metadata"])
+        except Exception:
+            row["metadata"] = {}
+    elif not row.get("metadata"):
+        row["metadata"] = {}
+    if row.get("progress") is not None:
+        row["progress"] = float(row["progress"])
+    for dt_key in ("started_at", "completed_at", "created_at", "updated_at"):
+        if isinstance(row.get(dt_key), datetime):
+            row[dt_key] = row[dt_key].isoformat()
+    return row
+
+
+def get_queued_download_jobs(limit: int = 10) -> List[Dict[str, Any]]:
+    """Obtiene tareas pendientes (status = 'QUEUED') en `download_jobs` ordenadas por prioridad."""
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        cursor.execute("""
+            SELECT id, job_id, content_id, media_item_id, title_id, user_id,
+                   title, provider, source_url, storage_path, hls_path,
+                   total_bytes, downloaded_bytes, progress, download_speed, eta,
+                   status, priority, quality, error_message, metadata,
+                   started_at, completed_at, created_at, updated_at
+            FROM download_jobs
+            WHERE status = 'QUEUED'
+            ORDER BY priority ASC, id ASC
+            LIMIT %s
+        """, (limit,))
+        rows = cursor.fetchall()
+        return [_normalize_download_job_row(r) for r in rows]
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def get_download_job(job_ref: Any) -> Optional[Dict[str, Any]]:
+    """Busca un registro de `download_jobs` por ID numérico o UUID `job_id`."""
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        if isinstance(job_ref, int) or (isinstance(job_ref, str) and job_ref.isdigit()):
+            cursor.execute("SELECT * FROM download_jobs WHERE id = %s LIMIT 1", (int(job_ref),))
+        else:
+            cursor.execute("SELECT * FROM download_jobs WHERE job_id = %s LIMIT 1", (str(job_ref),))
+        return _normalize_download_job_row(cursor.fetchone())
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def claim_download_job(job_ref: Any) -> Optional[Dict[str, Any]]:
+    """
+    Reclama atómicamente una tarea en `download_jobs` pasando de QUEUED -> DOWNLOADING
+    para evitar doble ejecución concurrente entre el trigger HTTP y el bucle de sondeo.
+    """
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        if isinstance(job_ref, int) or (isinstance(job_ref, str) and job_ref.isdigit()):
+            where_clause = "id = %s"
+            param = int(job_ref)
+        else:
+            where_clause = "job_id = %s"
+            param = str(job_ref)
+
+        cursor.execute(f"""
+            UPDATE download_jobs
+            SET status = 'DOWNLOADING',
+                download_speed = 'Iniciando...',
+                started_at = COALESCE(started_at, NOW()),
+                updated_at = NOW()
+            WHERE {where_clause} AND status = 'QUEUED'
+        """, (param,))
+
+        if cursor.rowcount != 1:
+            return None
+
+        cursor.execute(f"SELECT * FROM download_jobs WHERE {where_clause} LIMIT 1", (param,))
+        return _normalize_download_job_row(cursor.fetchone())
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def update_download_job_progress(
+    job_id: int,
+    progress: float,
+    speed: str,
+    eta: str,
+    downloaded_bytes: int = 0,
+    total_bytes: int = 0,
+    storage_path: Optional[str] = None,
+):
+    """Actualiza el progreso en tiempo real en `download_jobs`."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            UPDATE download_jobs
+            SET status = 'DOWNLOADING',
+                progress = %s,
+                download_speed = %s,
+                eta = %s,
+                downloaded_bytes = %s,
+                total_bytes = CASE WHEN %s > 0 THEN %s ELSE total_bytes END,
+                storage_path = COALESCE(%s, storage_path),
+                updated_at = NOW()
+            WHERE id = %s AND status IN ('QUEUED', 'DOWNLOADING', 'PROCESSING')
+        """, (
+            round(float(progress), 2),
+            speed,
+            eta,
+            int(downloaded_bytes),
+            int(total_bytes),
+            int(total_bytes),
+            storage_path,
+            int(job_id),
+        ))
+    except Exception as e:
+        logger.warning(f"Error actualizando progreso de download_job #{job_id}: {e}")
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def mark_download_job_ready(
+    job_id: int,
+    storage_path: str,
+    total_bytes: int,
+    title_id: Optional[int] = None,
+    media_item_id: Optional[int] = None,
+):
+    """Marca un registro de `download_jobs` como completado (READY)."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            UPDATE download_jobs
+            SET status = 'READY',
+                progress = 100.00,
+                download_speed = 'Completado',
+                eta = '00:00',
+                total_bytes = %s,
+                downloaded_bytes = %s,
+                storage_path = %s,
+                can_play_progressive = 1,
+                title_id = COALESCE(%s, title_id),
+                media_item_id = COALESCE(%s, media_item_id),
+                error_message = NULL,
+                completed_at = NOW(),
+                updated_at = NOW()
+            WHERE id = %s
+        """, (int(total_bytes), int(total_bytes), storage_path, title_id, media_item_id, int(job_id)))
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def mark_download_job_failed(job_id: int, error_message: str):
+    """Marca un registro de `download_jobs` como fallido (ERROR)."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            UPDATE download_jobs
+            SET status = 'ERROR',
+                download_speed = '0.0 MB/s',
+                eta = NULL,
+                error_message = %s,
+                completed_at = NOW(),
+                updated_at = NOW()
+            WHERE id = %s
+        """, (error_message[:2000], int(job_id)))
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def mark_download_job_cancelled(job_ref: Any):
+    """Marca un registro de `download_jobs` como cancelado (CANCELLED)."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    try:
+        if isinstance(job_ref, int) or (isinstance(job_ref, str) and job_ref.isdigit()):
+            where_clause, param = "id = %s", int(job_ref)
+        else:
+            where_clause, param = "job_id = %s", str(job_ref)
+
+        cursor.execute(f"""
+            UPDATE download_jobs
+            SET status = 'CANCELLED',
+                download_speed = '0.0 MB/s',
+                error_message = 'Descarga cancelada por el usuario.',
+                completed_at = NOW(),
+                updated_at = NOW()
+            WHERE {where_clause} AND status IN ('QUEUED', 'DOWNLOADING', 'PROCESSING')
+        """, (param,))
+    finally:
+        cursor.close()
+        conn.close()

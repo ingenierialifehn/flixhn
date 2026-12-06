@@ -14,9 +14,10 @@ STORAGE_DIR = BACKEND_DIR / "storage"
 MEDIA_DIR = STORAGE_DIR / "media"
 POSTERS_DIR = STORAGE_DIR / "app" / "public" / "posters"
 LOGS_DIR = STORAGE_DIR / "logs"
+DOWNLOADS_DIR = PROJECT_ROOT / "downloads"
 
 # Asegurar directorios esenciales
-for directory in [MEDIA_DIR, POSTERS_DIR, LOGS_DIR]:
+for directory in [MEDIA_DIR, POSTERS_DIR, LOGS_DIR, DOWNLOADS_DIR]:
     directory.mkdir(parents=True, exist_ok=True)
 
 # Archivo PID y Logs del Daemon
@@ -32,6 +33,11 @@ DB_NAME = os.getenv("DB_DATABASE", "flixhn")
 
 # API Local de FlixHN
 API_BASE_URL = os.getenv("FLIXHN_API_URL", "http://127.0.0.1:80/api")
+
+# Servidor HTTP ligero de disparo inmediato para Laravel -> Daemon
+DAEMON_HTTP_HOST = os.getenv("FLIXGRAB_HOST", "0.0.0.0")
+DAEMON_HTTP_PORT = int(os.getenv("FLIXGRAB_PORT", "8001"))
+DAEMON_SECRET = os.getenv("FLIXGRAB_DAEMON_SECRET", "")
 
 # Parámetros del motor de descarga
 POLL_INTERVAL_SECONDS = 3.0       # Frecuencia de verificación de tareas

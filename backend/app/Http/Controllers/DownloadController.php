@@ -48,14 +48,22 @@ class DownloadController extends Controller
             $isExisting = $job->wasRecentlyCreated === false;
             $code = $isExisting ? 200 : 201;
 
+            $daemonNotified = $this->downloadService->wasDaemonNotified();
+
             return response()->json([
                 'success' => true,
-                'message' => $isExisting 
+                'message' => $isExisting
                     ? "Trabajo ya existente para '{$job->title}' en estado {$job->status}."
-                    : "Descarga iniciada con éxito para '{$job->title}'.",
+                    : ($daemonNotified
+                        ? "Descarga iniciada inmediatamente para '{$job->title}'."
+                        : "Descarga encolada para '{$job->title}'."),
                 'job' => $job,
                 'status' => $job->status,
+                'progress' => (float) $job->progress,
+                'download_speed' => $job->download_speed,
+                'eta' => $job->eta,
                 'can_play_progressive' => (bool) $job->can_play_progressive,
+                'daemon_notified' => $daemonNotified,
             ], $code);
         } catch (\InvalidArgumentException $e) {
             return response()->json([
@@ -228,12 +236,18 @@ class DownloadController extends Controller
             'error_message' => null,
             'retry_count' => $job->retry_count + 1,
             'started_at' => now(),
+            'completed_at' => null,
         ]);
+
+        $daemonNotified = $this->downloadService->notifyDaemonNewJob($job);
 
         return response()->json([
             'success' => true,
-            'message' => "Trabajo '{$job->title}' re-encolado exitosamente.",
-            'job' => $job,
+            'message' => $daemonNotified
+                ? "Trabajo '{$job->title}' re-encolado y enviado al daemon inmediatamente."
+                : "Trabajo '{$job->title}' re-encolado exitosamente.",
+            'job' => $job->fresh(),
+            'daemon_notified' => $daemonNotified,
         ]);
     }
 }

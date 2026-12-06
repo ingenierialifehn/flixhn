@@ -15,11 +15,21 @@ from typing import Dict, Any, Optional, Callable
 
 from config import (
     MEDIA_DIR,
+    DOWNLOADS_DIR,
     POSTERS_DIR,
     CHUNK_SIZE_BYTES,
     MIN_FILE_SIZE_BYTES
 )
-from db import update_task_progress, mark_task_completed, mark_task_failed, index_media_content
+from db import (
+    update_task_progress,
+    mark_task_completed,
+    mark_task_failed,
+    index_media_content,
+    update_download_job_progress,
+    mark_download_job_ready,
+    mark_download_job_failed,
+    mark_download_job_cancelled,
+)
 
 logger = logging.getLogger("FlixGrabDaemon.Downloader")
 
@@ -322,3 +332,165 @@ class FlixGrabDownloader:
     def _generate_fallback_media(self, target_path: Path) -> bool:
         logger.warning(f"No se generará video sintético ni de prueba para '{self.title}'. Solo se acepta contenido auténtico.")
         return False
+
+
+class DownloadJobExecutor:
+    """
+    Ejecutor inmediato para tareas de la tabla `download_jobs`.
+    Guarda el archivo en `storage_path` (o `downloads/<slug>.mp4`),
+    actualiza el progreso real en MySQL y soporta cancelación cooperativa.
+    """
+
+    def __init__(self, job: Dict[str, Any], is_cancelled_fn: Optional[Callable[[], bool]] = None):
+        self.job = job
+        self.job_db_id = int(job["id"])
+        self.job_uuid = job.get("job_id")
+        self.title = job.get("title") or "Video FlixGrab"
+        self.provider = job.get("provider") or "netflix"
+        self.source_url = (job.get("source_url") or "").strip()
+        self.metadata = job.get("metadata") or {}
+        self.is_cancelled_fn = is_cancelled_fn or (lambda: False)
+
+    def resolve_target_path(self) -> Path:
+        raw_path = (self.job.get("storage_path") or "").strip()
+        if raw_path:
+            target = Path(raw_path)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                return target
+            except Exception as e:
+                logger.warning(f"No se pudo usar storage_path '{raw_path}': {e}. Usando downloads/.")
+
+        slug = slugify(self.title) or f"video_{self.job_db_id}"
+        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        return DOWNLOADS_DIR / f"{slug}.mp4"
+
+    def execute(self) -> bool:
+        target_path = self.resolve_target_path()
+        part_path = Path(str(target_path) + ".part")
+        target_str = str(target_path).replace("\\", "/")
+
+        logger.info(f"[DownloadJob #{self.job_db_id}] Ejecución inmediata: '{self.title}' -> {target_path}")
+
+        if not self.source_url or not self.source_url.startswith(("http://", "https://")):
+            msg = f"URL de origen inválida para '{self.title}': {self.source_url}"
+            logger.error(f"[DownloadJob #{self.job_db_id}] {msg}")
+            mark_download_job_failed(self.job_db_id, msg)
+            return False
+
+        try:
+            response = requests.get(
+                self.source_url,
+                stream=True,
+                timeout=(15, 60),
+                headers={"User-Agent": "FlixGrab/4.0 (OTT-Sync-Official)"},
+            )
+
+            if response.status_code not in (200, 206):
+                msg = f"El servidor origen respondió HTTP {response.status_code}."
+                mark_download_job_failed(self.job_db_id, msg)
+                return False
+
+            content_type = (response.headers.get("content-type") or "").lower()
+            if "text/html" in content_type:
+                msg = (
+                    f"La URL devolvió HTML en lugar de un flujo multimedia directo ({self.source_url}). "
+                    "Verifica que la fuente apunte al stream resuelto."
+                )
+                mark_download_job_failed(self.job_db_id, msg)
+                return False
+
+            total_header = response.headers.get("content-length")
+            total_bytes = int(total_header) if total_header and total_header.isdigit() else 0
+            downloaded_bytes = 0
+            start_time = time.time()
+            last_update = 0.0
+
+            with open(part_path, "wb") as fh:
+                for chunk in response.iter_content(chunk_size=CHUNK_SIZE_BYTES):
+                    if self.is_cancelled_fn():
+                        logger.info(f"[DownloadJob #{self.job_db_id}] Cancelado durante la descarga.")
+                        fh.close()
+                        part_path.unlink(missing_ok=True)
+                        mark_download_job_cancelled(self.job_db_id)
+                        return False
+
+                    if not chunk:
+                        continue
+
+                    fh.write(chunk)
+                    downloaded_bytes += len(chunk)
+
+                    now = time.time()
+                    if (now - last_update) >= 1.0 or (total_bytes > 0 and downloaded_bytes >= total_bytes):
+                        elapsed = max(0.1, now - start_time)
+                        speed_bps = downloaded_bytes / elapsed
+                        speed_str = f"{format_bytes(speed_bps)}/s"
+                        if total_bytes > 0:
+                            pct = min(99.0, (downloaded_bytes / total_bytes) * 100.0)
+                            eta_str = format_eta(max(0, total_bytes - downloaded_bytes) / max(1.0, speed_bps))
+                        else:
+                            pct = min(95.0, (downloaded_bytes / (25 * 1024 * 1024)) * 100.0)
+                            eta_str = "--:--"
+
+                        update_download_job_progress(
+                            job_id=self.job_db_id,
+                            progress=pct,
+                            speed=speed_str,
+                            eta=eta_str,
+                            downloaded_bytes=downloaded_bytes,
+                            total_bytes=total_bytes,
+                            storage_path=target_str,
+                        )
+                        last_update = now
+
+            if not part_path.exists() or part_path.stat().st_size < MIN_FILE_SIZE_BYTES:
+                size_found = part_path.stat().st_size if part_path.exists() else 0
+                part_path.unlink(missing_ok=True)
+                msg = f"Archivo descargado demasiado pequeño ({size_found} bytes; mínimo {MIN_FILE_SIZE_BYTES} bytes)."
+                mark_download_job_failed(self.job_db_id, msg)
+                return False
+
+            if target_path.exists():
+                target_path.unlink()
+            part_path.rename(target_path)
+
+            final_size = target_path.stat().st_size
+            slug = slugify(self.title) or f"video_{self.job_db_id}"
+            local_poster = download_poster(slug, self.metadata.get("poster_url"))
+
+            title_id = None
+            media_item_id = None
+            try:
+                idx = index_media_content(
+                    title_name=self.title,
+                    file_path=target_str,
+                    poster_url=local_poster,
+                    backdrop_url=self.metadata.get("backdrop_url") or DEFAULT_BACKDROP_FALLBACK,
+                    overview=self.metadata.get("overview") or f"Contenido '{self.title}' descargado con FlixGrab.",
+                    provider=self.provider,
+                    media_type=self.metadata.get("type") or "movie",
+                    release_year=self.metadata.get("year"),
+                    genre=self.metadata.get("genre") or "Streaming",
+                    duration_seconds=int(self.job.get("duration_seconds") or 3600),
+                    file_size_bytes=final_size,
+                )
+                title_id = idx.get("title_id")
+                media_item_id = idx.get("media_item_id")
+            except Exception as idx_err:
+                logger.warning(f"[DownloadJob #{self.job_db_id}] Aviso al indexar catálogo: {idx_err}")
+
+            mark_download_job_ready(
+                job_id=self.job_db_id,
+                storage_path=target_str,
+                total_bytes=final_size,
+                title_id=title_id,
+                media_item_id=media_item_id,
+            )
+            logger.info(f"[DownloadJob #{self.job_db_id}] COMPLETADO: {target_path} ({format_bytes(final_size)})")
+            return True
+        except Exception as e:
+            part_path.unlink(missing_ok=True)
+            logger.error(f"[DownloadJob #{self.job_db_id}] Error de descarga: {e}")
+            mark_download_job_failed(self.job_db_id, str(e))
+            return False

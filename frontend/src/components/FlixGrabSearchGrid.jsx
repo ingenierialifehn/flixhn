@@ -11,6 +11,7 @@ import {
   Search,
 } from 'lucide-react';
 import { resolvePosterUrl } from '../utils/media';
+import FlixGrabDownloadButton from './FlixGrabDownloadButton';
 
 /**
  * Insignia visual distintiva de cada plataforma OTT y catálogo local FlixHN
@@ -352,18 +353,13 @@ const FlixGrabSearchGrid = ({
                   ) : (
                     // Estado 2: Disponible para Descarga e Ingesta On-Demand con FlixGrab
                     <div className="grid grid-cols-1 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (onPlay) onPlay(item);
+                      <FlixGrabDownloadButton
+                        item={item}
+                        initialJob={item.download_job || null}
+                        onPlay={(mediaItem) => {
+                          if (onPlay) onPlay(mediaItem);
                         }}
-                        className="flex items-center justify-center gap-1.5 w-full py-2 px-2.5 rounded-lg text-xs font-bold transition-all shadow-md shadow-red-950/40 bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 text-white active:scale-95 cursor-pointer"
-                        title="Descarga automática con FlixGrab Engine y reproducción inmediata"
-                      >
-                        <DownloadCloud className="w-3.5 h-3.5 text-white shrink-0" />
-                        <span className="truncate">+ FlixGrab / Descargar</span>
-                      </button>
+                      />
                     </div>
                   )}
                 </div>

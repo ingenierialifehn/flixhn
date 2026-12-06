@@ -20,6 +20,7 @@ class DownloadService
     protected int $minFreeSpaceMb;
     protected string $storagePath;
     protected string $hlsStoragePath;
+    protected bool $lastDaemonNotified = false;
 
     public function __construct()
     {
@@ -30,6 +31,11 @@ class DownloadService
         $this->hlsStoragePath = (string) config('flixgrab.hls_storage_path', storage_path('media/hls_live'));
 
         $this->ensureDirectories();
+    }
+
+    public function wasDaemonNotified(): bool
+    {
+        return $this->lastDaemonNotified;
     }
 
     /**
@@ -126,8 +132,9 @@ class DownloadService
                 return $existingJob; // Contenido real ya descargado y listo
             }
             if ($existingJob->isActive()) {
+                $this->lastDaemonNotified = false;
                 if ($existingJob->status === 'QUEUED') {
-                    $this->notifyDaemonNewJob($existingJob);
+                    $this->lastDaemonNotified = $this->notifyDaemonNewJob($existingJob);
                 }
                 $realResolver->ensureBackgroundDownloadRunning($existingJob);
                 return $existingJob->fresh();
@@ -176,6 +183,7 @@ class DownloadService
 
         // 5. Notificar al daemon Python FlixGrab y garantizar ejecutor en segundo plano
         $dispatchedToDaemon = $this->notifyDaemonNewJob($downloadJob);
+        $this->lastDaemonNotified = $dispatchedToDaemon;
         $realResolver->ensureBackgroundDownloadRunning($downloadJob);
 
         if (!$dispatchedToDaemon) {
@@ -190,25 +198,40 @@ class DownloadService
     }
 
     /**
-     * Comunica la nueva tarea al microservicio Python FlixGrab.
+     * Comunica inmediatamente la nueva tarea al daemon Python FlixGrab (/trigger o /jobs).
      */
-    protected function notifyDaemonNewJob(DownloadJob $job): bool
+    public function notifyDaemonNewJob(DownloadJob $job): bool
     {
+        $baseUrl = $this->getActiveDaemonUrl();
+        $secret = (string) config('flixgrab.daemon_secret', '');
+
+        $payload = [
+            'id' => $job->id,
+            'job_id' => $job->job_id,
+            'content_id' => $job->content_id,
+            'title' => $job->title,
+            'source_url' => $job->source_url,
+            'storage_path' => $job->storage_path,
+            'hls_path' => $job->hls_path,
+            'provider' => $job->provider,
+            'priority' => $job->priority,
+            'quality' => $job->quality,
+        ];
+
         try {
-            $response = Http::timeout(3)->post("{$this->getActiveDaemonUrl()}/jobs", [
-                'job_id' => $job->job_id,
-                'content_id' => $job->content_id,
-                'title' => $job->title,
-                'source_url' => $job->source_url,
-                'storage_path' => $job->storage_path,
-                'hls_path' => $job->hls_path,
-                'provider' => $job->provider,
-                'priority' => $job->priority,
-                'quality' => $job->quality,
-            ]);
+            $client = Http::timeout(3)->connectTimeout(1);
+            if ($secret !== '') {
+                $client = $client->withHeader('X-FlixGrab-Token', $secret);
+            }
+
+            // Intentar primero /trigger (flixgrab_daemon.py), con fallback automático a /jobs (flixgrab.py)
+            $response = $client->post("{$baseUrl}/trigger", $payload);
+            if ($response->status() === 404 || $response->status() === 405) {
+                $response = $client->post("{$baseUrl}/jobs", $payload);
+            }
 
             if ($response->successful()) {
-                Log::info("DownloadService: Tarea [{$job->title}] aceptada por FlixGrab Daemon.");
+                Log::info("DownloadService: Tarea #{$job->id} [{$job->title}] aceptada inmediatamente por FlixGrab Daemon.");
                 return true;
             }
         } catch (\Throwable $e) {
@@ -367,13 +390,25 @@ class DownloadService
             'completed_at' => now(),
         ]);
 
-        // Notificar al daemon para matar el proceso / subproceso
-        if ($job->job_id) {
-            try {
-                Http::timeout(3)->post("{$this->getActiveDaemonUrl()}/jobs/{$job->job_id}/cancel");
-            } catch (\Throwable $e) {
-                Log::info("No fue posible notificar cancelación a daemon: " . $e->getMessage());
+        // Notificar al daemon para detener inmediatamente el proceso / descarga activa
+        try {
+            $baseUrl = $this->getActiveDaemonUrl();
+            $secret = (string) config('flixgrab.daemon_secret', '');
+            $client = Http::timeout(3)->connectTimeout(1);
+            if ($secret !== '') {
+                $client = $client->withHeader('X-FlixGrab-Token', $secret);
             }
+
+            $resp = $client->post("{$baseUrl}/cancel", [
+                'id' => $job->id,
+                'job_id' => $job->job_id,
+            ]);
+
+            if (($resp->status() === 404 || $resp->status() === 405) && $job->job_id) {
+                $client->post("{$baseUrl}/jobs/{$job->job_id}/cancel");
+            }
+        } catch (\Throwable $e) {
+            Log::info("No fue posible notificar cancelación a daemon: " . $e->getMessage());
         }
 
         return $job->fresh();
