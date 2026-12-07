@@ -24,6 +24,7 @@ import {
   Zap,
   Sparkles,
   ShieldCheck,
+  AlertCircle,
 } from 'lucide-react';
 import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
@@ -127,6 +128,18 @@ const VideoPlayer = ({
   // Medio activo evaluado al inicio para evitar ReferenceError por Temporal Dead Zone
   const activeMedia = currentEpisode || title;
   const resolvedTitleId = title?.id ?? titleId ?? null;
+  const API_BASE_URL = (import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL || '').replace(/\/api\/?$/, '');
+
+  // URL de descarga FlixGrab del título o episodio activo
+  const currentDownloadUrl = useMemo(() => {
+    return (
+      activeMedia?.download_url ||
+      title?.download_url ||
+      activeMedia?.source_url ||
+      title?.source_url ||
+      null
+    );
+  }, [activeMedia?.download_url, activeMedia?.source_url, title?.download_url, title?.source_url]);
 
   // Detección de contenido protegido con DRM basada en prop isDRM, prop sourceType o metadatos del título/episodio
   const isDrmContent = useMemo(() => {
@@ -155,9 +168,23 @@ const VideoPlayer = ({
   const [sourceType, setSourceType] = useState(propSourceType || (isDrmContent ? 'DRM-HLS' : 'LOCAL-HLS')); // 'LOCAL-HLS' | 'DRM-HLS' | 'OTT-HLS-AUTHORIZED' | 'OTT-DASH-AUTHORIZED' | 'OTT-EXTERNAL' | 'OTT-UNAVAILABLE'
   const [ottPlaybackInfo, setOttPlaybackInfo] = useState(null);
 
-  // Estado y telemetría para streaming progresivo inteligente FlixGrab
+  // Estado del Motor de Clon FlixGrab
+  const [downloadJobId, setDownloadJobId] = useState(null);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState(0);
+  const [downloadStatus, setDownloadStatus] = useState('idle'); // idle, downloading, ready, error
+  const [downloadError, setDownloadError] = useState(null);
+  const [downloadPhase, setDownloadPhase] = useState(''); // QUEUED, DOWNLOADING, PROCESSING, READY, ERROR
+
+  // Referencias y telemetría para streaming progresivo inteligente FlixGrab
   const fallbackProgressiveUrlRef = useRef(null);
   const hasFallenBackToProgressiveRef = useRef(false);
+  const progressiveSourceLoadedRef = useRef(null);
+  const hlsSourceLoadedRef = useRef(null);
+  const downloadPollIntervalRef = useRef(null);
+  const playbackSpeedRef = useRef(1);
+  const downloadJobIdRef = useRef(null);
+  const progressiveJobIdRef = useRef(null);
 
   const [progressiveInfo, setProgressiveInfo] = useState({
     active: false,
@@ -173,21 +200,35 @@ const VideoPlayer = ({
   const progressiveTimerRef = useRef(null);
 
   const handleCancelDownload = useCallback(async () => {
-    if (progressiveInfo.jobId) {
+    const activeJobToCancel = downloadJobId || progressiveInfo.jobId;
+    if (activeJobToCancel) {
       try {
-        await api.post(`/download/${progressiveInfo.jobId}/cancel`);
+        await api.post(`/download/${activeJobToCancel}/cancel`);
       } catch (e) {}
+    }
+    if (downloadPollIntervalRef.current) {
+      clearInterval(downloadPollIntervalRef.current);
+      downloadPollIntervalRef.current = null;
     }
     if (progressiveTimerRef.current) {
       clearInterval(progressiveTimerRef.current);
+      progressiveTimerRef.current = null;
     }
+    setIsDownloading(false);
+    setDownloadJobId(null);
+    setDownloadProgress(0);
+    setDownloadStatus('idle');
+    setDownloadError(null);
+    setDownloadPhase('');
+    progressiveSourceLoadedRef.current = null;
+    hlsSourceLoadedRef.current = null;
     setProgressiveInfo((prev) => ({ ...prev, active: false }));
     if (typeof onBack === 'function') {
       onBack();
     } else if (typeof onClose === 'function') {
       onClose();
     }
-  }, [progressiveInfo.jobId, onBack, onClose]);
+  }, [downloadJobId, progressiveInfo.jobId, onBack, onClose]);
 
   // Limpieza de instancia HLS sin perturbar el elemento de video subyacente
   const cleanupHls = useCallback(() => {
@@ -270,9 +311,31 @@ const VideoPlayer = ({
     return () => {
       if (progressiveTimerRef.current) {
         clearInterval(progressiveTimerRef.current);
+        progressiveTimerRef.current = null;
+      }
+      if (downloadPollIntervalRef.current) {
+        clearInterval(downloadPollIntervalRef.current);
+        downloadPollIntervalRef.current = null;
       }
     };
   }, []);
+
+  // Reiniciar estado FlixGrab al cambiar de título o episodio
+  useEffect(() => {
+    if (downloadPollIntervalRef.current) {
+      clearInterval(downloadPollIntervalRef.current);
+      downloadPollIntervalRef.current = null;
+    }
+    setDownloadJobId(null);
+    setIsDownloading(false);
+    setDownloadProgress(0);
+    setDownloadStatus('idle');
+    setDownloadError(null);
+    setDownloadPhase('');
+    progressiveSourceLoadedRef.current = null;
+    hlsSourceLoadedRef.current = null;
+    hasFallenBackToProgressiveRef.current = false;
+  }, [resolvedTitleId, currentEpisode?.id]);
 
 
   // Menús desplegables de controles
@@ -294,6 +357,18 @@ const VideoPlayer = ({
   // Velocidad de reproducción (0.75x, 1x, 1.25x, 1.5x)
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const speedOptions = [0.75, 1, 1.25, 1.5];
+
+  useEffect(() => {
+    playbackSpeedRef.current = playbackSpeed;
+  }, [playbackSpeed]);
+
+  useEffect(() => {
+    downloadJobIdRef.current = downloadJobId;
+  }, [downloadJobId]);
+
+  useEffect(() => {
+    progressiveJobIdRef.current = progressiveInfo.jobId;
+  }, [progressiveInfo.jobId]);
 
   // Pistas de Audio y Subtítulos
   const [audioTracks, setAudioTracks] = useState([]);
@@ -529,7 +604,8 @@ const VideoPlayer = ({
     (title?.provider && title.provider !== 'local' && title.provider !== 'emby') ||
     (title?.stream_path && (title.stream_path.includes('storage/media/') || title.stream_path.includes('/storage/media/'))) ||
     (activeMedia?.stream_path && (activeMedia.stream_path.includes('storage/media/') || activeMedia.stream_path.includes('/storage/media/'))) ||
-    progressiveInfo?.active
+    progressiveInfo?.active ||
+    isDownloading
   );
 
   // Extraer el ID de ítem del servidor de medios (Emby Item ID)
@@ -581,7 +657,6 @@ const VideoPlayer = ({
   }, [rawStreamPath]);
 
   const isOtt = isDownloadedOtt || (!activeMedia?.emby_id && !targetItemId);
-  const API_BASE_URL = (import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL || '').replace(/\/api\/?$/, '');
   const ottStreamUrl = activeMedia?.id ? `${API_BASE_URL}/api/media/${activeMedia.id}/stream` : '';
 
   // Resolución de URL de video: valida si el item posee emby_id antes de construir URL de Emby
@@ -683,10 +758,492 @@ const VideoPlayer = ({
     );
   }, [drmUrl, activeMedia?.drm_url, activeMedia?.drmUrl, title?.drm_url, title?.drmUrl, streamUrl]);
 
+  // Resuelve la URL HLS reproducible a partir de hls_path, hls_playlist_url o stream_url
+  const resolveHlsStreamUrl = useCallback((payload, fallbackJobId) => {
+    const job = payload?.job || {};
+    const rawHlsPath = payload?.hls_path || job.hls_path || null;
+    const playlistUrl = payload?.hls_playlist_url || job.hls_playlist_url || null;
+    const streamUrlCandidate = payload?.stream_url || null;
+
+    const toAbsoluteUrl = (candidate) => {
+      if (!candidate || typeof candidate !== 'string') return null;
+      if (/^https?:\/\//i.test(candidate)) return candidate;
+      if (candidate.startsWith('/')) return `${API_BASE_URL}${candidate}`;
+      return null;
+    };
+
+    if (rawHlsPath && typeof rawHlsPath === 'string') {
+      if (/^https?:\/\//i.test(rawHlsPath) || rawHlsPath.startsWith('/api/')) {
+        return toAbsoluteUrl(rawHlsPath);
+      }
+      if (playlistUrl) {
+        return toAbsoluteUrl(playlistUrl);
+      }
+      const normalizedPath = rawHlsPath.replace(/\\/g, '/');
+      const liveMatch = normalizedPath.match(/hls_live\/([^/]+)\/?$/i);
+      if (liveMatch && liveMatch[1]) {
+        return `${API_BASE_URL}/api/streaming/hls/${liveMatch[1]}/playlist.m3u8`;
+      }
+      if (normalizedPath.endsWith('.m3u8')) {
+        return toAbsoluteUrl(normalizedPath.startsWith('/') ? normalizedPath : `/${normalizedPath}`);
+      }
+    }
+
+    if (playlistUrl) {
+      return toAbsoluteUrl(playlistUrl);
+    }
+
+    if (streamUrlCandidate && (streamUrlCandidate.includes('.m3u8') || streamUrlCandidate.includes('/hls/'))) {
+      return toAbsoluteUrl(streamUrlCandidate);
+    }
+
+    if (fallbackJobId) {
+      return `${API_BASE_URL}/api/streaming/hls/${fallbackJobId}/playlist.m3u8`;
+    }
+
+    return toAbsoluteUrl(streamUrlCandidate);
+  }, [API_BASE_URL]);
+
+  // Carga un stream HLS (hls.js o soporte nativo Safari) a nivel de componente
+  const loadHlsStream = useCallback((hlsSourceUrl, resumeSeconds = 0, isCancelledCheck = () => false) => {
+    const video = videoRef.current;
+    if (!video || !hlsSourceUrl || isCancelledCheck()) return;
+
+    cleanupMediaInstance();
+    setPlaybackMode('hls');
+    setPlaybackError(null);
+
+    if (Hls.isSupported()) {
+      const hls = new Hls({
+        capLevelToPlayerSize: true,
+        autoStartLoad: true,
+        loader: EmbyHlsLoader,
+        fLoader: EmbyHlsLoader,
+        pLoader: EmbyHlsLoader,
+        xhrSetup: function (xhr) {
+          const token = window.__FLIXHN_ACTIVE_API_KEY__ || apiKeyRef.current;
+          if (token) {
+            xhr.setRequestHeader('X-Emby-Token', token);
+            xhr.setRequestHeader('X-MediaBrowser-Token', token);
+          }
+        },
+      });
+      hlsRef.current = hls;
+
+      hls.loadSource(hlsSourceUrl);
+      hls.attachMedia(video);
+
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (isCancelledCheck()) return;
+        setIsLoading(false);
+
+        if (hls.levels && hls.levels.length > 0) {
+          const lvls = hls.levels.map((lvl, index) => {
+            const h = lvl.height || 0;
+            let label = h > 0 ? `${h}p` : `${Math.round((lvl.bitrate || 0) / 1000)}k`;
+            if (h >= 2160) label = '4K (2160p)';
+            else if (h >= 1440) label = '2K (1440p)';
+            else if (h >= 1080) label = '1080p';
+            else if (h >= 720) label = '720p';
+            else if (h >= 480) label = '480p';
+            return { id: index, height: h, bitrate: lvl.bitrate, label };
+          });
+          setQualityLevels(lvls);
+          const current = hls.currentLevel;
+          if (current >= 0 && lvls[current]) {
+            setActiveResolution(lvls[current].label);
+          } else if (lvls[0]) {
+            setActiveResolution(lvls[0].label);
+          }
+        }
+
+        if (hls.audioTracks && hls.audioTracks.length > 0) {
+          setAudioTracks(hls.audioTracks.map((t, idx) => ({
+            id: idx,
+            name: t.name || `Pista ${idx + 1}`,
+            lang: t.lang || 'es',
+          })));
+          setCurrentAudioTrack(hls.audioTrack || 0);
+        }
+
+        if (hls.subtitleTracks && hls.subtitleTracks.length > 0) {
+          setSubtitleTracks(hls.subtitleTracks.map((s, idx) => ({
+            id: idx,
+            name: s.name || `Subtítulo ${idx + 1}`,
+          })));
+        }
+
+        if (resumeSeconds > 0) {
+          video.currentTime = resumeSeconds;
+        }
+
+        video.playbackRate = playbackSpeedRef.current;
+        video.play().then(() => {
+          if (!isCancelledCheck()) setIsPlaying(true);
+        }).catch(() => {});
+      });
+
+      hls.on(Hls.Events.LEVEL_SWITCHED, (event, data) => {
+        if (hls.levels && hls.levels[data.level]) {
+          const h = hls.levels[data.level].height || 0;
+          let label = h > 0 ? `${h}p` : 'Auto';
+          if (h >= 2160) label = '4K';
+          else if (h >= 1080) label = '1080p';
+          else if (h >= 720) label = '720p';
+          else if (h >= 480) label = '480p';
+          setActiveResolution(label);
+        }
+      });
+
+      let mediaRecoveryCount = 0;
+      hls.on(Hls.Events.ERROR, (event, data) => {
+        if (data.fatal) {
+          switch (data.type) {
+            case Hls.ErrorTypes.NETWORK_ERROR:
+              console.warn('Error de red HLS fatal, reintentando carga...', data);
+              hls.startLoad();
+              break;
+            case Hls.ErrorTypes.MEDIA_ERROR:
+              mediaRecoveryCount++;
+              if (mediaRecoveryCount === 1) {
+                console.warn('Error de medios HLS (intento 1/2), recuperando...');
+                hls.recoverMediaError();
+              } else if (mediaRecoveryCount === 2) {
+                console.warn('Error de medios HLS (intento 2/2), intercambiando audio codec...');
+                hls.swapAudioCodec();
+                hls.recoverMediaError();
+              } else {
+                console.warn('Falla irrecuperable en HLS MSE. Conmutando automáticamente a stream progresivo MP4 directo...');
+                const activeFallbackJobId = downloadJobIdRef.current || progressiveJobIdRef.current;
+                const fallbackUrl =
+                  fallbackProgressiveUrlRef.current ||
+                  (activeFallbackJobId ? `${API_BASE_URL}/api/streaming/progressive/${activeFallbackJobId}` : null);
+                if (fallbackUrl && videoRef.current) {
+                  switchToProgressiveFallback(fallbackUrl);
+                } else {
+                  setIsLoading(false);
+                  setPlaybackError('Error de decodificación en el flujo HLS.');
+                }
+              }
+              break;
+            default:
+              console.warn('Error HLS fatal no recuperable:', data);
+              const defaultFallbackJobId = downloadJobIdRef.current || progressiveJobIdRef.current;
+              const fallbackUrl =
+                fallbackProgressiveUrlRef.current ||
+                (defaultFallbackJobId ? `${API_BASE_URL}/api/streaming/progressive/${defaultFallbackJobId}` : null);
+              if (fallbackUrl && videoRef.current) {
+                switchToProgressiveFallback(fallbackUrl);
+              } else {
+                setIsLoading(false);
+                setPlaybackError('No se pudo procesar la transmisión desde el servidor de medios.');
+              }
+              break;
+          }
+        }
+      });
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = hlsSourceUrl;
+      video.addEventListener('loadedmetadata', () => {
+        if (isCancelledCheck()) return;
+        setIsLoading(false);
+        if (resumeSeconds > 0) video.currentTime = resumeSeconds;
+        video.playbackRate = playbackSpeedRef.current;
+        video.play().then(() => {
+          if (!isCancelledCheck()) setIsPlaying(true);
+        }).catch(() => {});
+      }, { once: true });
+    }
+  }, [API_BASE_URL, cleanupMediaInstance, switchToProgressiveFallback]);
+
+  // Configura el <video ref={videoRef}> con la fuente progresiva /api/streaming/progressive/{downloadJobId}
+  const attachProgressiveStream = useCallback((jobId) => {
+    const video = videoRef.current;
+    if (!video || !jobId) return;
+
+    const progressiveUrl = `${API_BASE_URL}/api/streaming/progressive/${jobId}`;
+    if (progressiveSourceLoadedRef.current === progressiveUrl && video.src) {
+      return;
+    }
+
+    progressiveSourceLoadedRef.current = progressiveUrl;
+    hasFallenBackToProgressiveRef.current = false;
+    fallbackProgressiveUrlRef.current = `${progressiveUrl}?transcode=1`;
+
+    cleanupHls();
+    cleanupShaka();
+    setPlaybackError(null);
+    setPlaybackMode('direct');
+    setSourceType('LOCAL-DIRECT');
+
+    video.src = progressiveUrl;
+    video.load();
+    video.play()
+      .then(() => {
+        setIsPlaying(true);
+        setIsLoading(false);
+      })
+      .catch((err) => {
+        console.warn('[VideoPlayer][FlixGrab] Reproducción progresiva esperando interacción del usuario:', err?.name);
+        setIsLoading(false);
+      });
+  }, [API_BASE_URL, cleanupHls, cleanupShaka]);
+
+  // Consulta el estado del trabajo FlixGrab mediante GET /api/download/{downloadJobId}/status
+  const checkDownloadStatus = useCallback(async (jobId) => {
+    if (!jobId) return null;
+
+    try {
+      const res = await api.get(`/download/${jobId}/status`);
+      const data = res.data || {};
+      const job = data.job || {};
+
+      const resolvedJobId = data.job_id || job.job_id || job.id || data.id || jobId;
+      const rawStatus = String(data.status || job.status || '').toUpperCase();
+      const rawProgress = Number(data.progress ?? job.progress ?? 0);
+      const safeProgress = Number.isFinite(rawProgress) ? Math.max(0, Math.min(100, rawProgress)) : 0;
+
+      if (resolvedJobId) {
+        setDownloadJobId((prev) => (prev !== resolvedJobId ? resolvedJobId : prev));
+      }
+      setDownloadProgress(safeProgress);
+      setDownloadPhase(rawStatus);
+
+      const progressiveUrl = `${API_BASE_URL}/api/streaming/progressive/${resolvedJobId}`;
+      setProgressiveInfo((prev) => ({
+        ...prev,
+        active: ['QUEUED', 'DOWNLOADING', 'PROCESSING'].includes(rawStatus),
+        jobId: resolvedJobId,
+        status: rawStatus || prev.status,
+        progress: safeProgress,
+        downloadSpeed: data.download_speed || job.download_speed || prev.downloadSpeed || '0.0 MB/s',
+        eta: data.eta || job.eta || prev.eta || '--:--',
+        segmentsReady: data.segments_ready ?? job.segments_ready ?? prev.segmentsReady ?? 0,
+        canPlayProgressive: Boolean(
+          data.can_play_progressive ??
+          job.can_play_progressive ??
+          ['DOWNLOADING', 'PROCESSING', 'READY'].includes(rawStatus)
+        ),
+        streamUrl: progressiveUrl,
+      }));
+
+      if (rawStatus === 'READY') {
+        if (downloadPollIntervalRef.current) {
+          clearInterval(downloadPollIntervalRef.current);
+          downloadPollIntervalRef.current = null;
+        }
+        setDownloadProgress(100);
+        setDownloadStatus('ready');
+        setDownloadError(null);
+        setIsDownloading(false);
+
+        const hlsUrl = resolveHlsStreamUrl(data, resolvedJobId);
+        if (hlsUrl && hlsSourceLoadedRef.current !== hlsUrl) {
+          hlsSourceLoadedRef.current = hlsUrl;
+          fallbackProgressiveUrlRef.current = progressiveUrl;
+          const resumeAt = videoRef.current?.currentTime > 0 ? videoRef.current.currentTime : 0;
+          setSourceType('LOCAL-HLS');
+          loadHlsStream(hlsUrl, resumeAt);
+        }
+      } else if (rawStatus === 'DOWNLOADING' || rawStatus === 'PROCESSING') {
+        setDownloadStatus('downloading');
+        setDownloadError(null);
+        setIsDownloading(true);
+        // Reproducción progresiva inmediata mientras continúa la descarga en segundo plano
+        attachProgressiveStream(resolvedJobId);
+      } else if (rawStatus === 'QUEUED') {
+        setDownloadStatus('downloading');
+        setDownloadError(null);
+        setIsDownloading(true);
+      } else if (rawStatus === 'ERROR' || rawStatus === 'FAILED' || rawStatus === 'CANCELLED') {
+        if (downloadPollIntervalRef.current) {
+          clearInterval(downloadPollIntervalRef.current);
+          downloadPollIntervalRef.current = null;
+        }
+        setIsDownloading(false);
+        setDownloadStatus('error');
+        setIsLoading(false);
+        setDownloadError(
+          data.error_message ||
+          job.error_message ||
+          data.message ||
+          'Ocurrió un error durante la descarga en el motor FlixGrab.'
+        );
+      }
+
+      return data;
+    } catch (err) {
+      console.error('[VideoPlayer][FlixGrab] Error consultando estado de descarga:', err);
+      const errMsg = err?.response?.data?.message || 'Error al consultar el estado de la descarga FlixGrab.';
+      if (err?.response?.status === 404 || err?.response?.status >= 500) {
+        if (downloadPollIntervalRef.current) {
+          clearInterval(downloadPollIntervalRef.current);
+          downloadPollIntervalRef.current = null;
+        }
+        setIsDownloading(false);
+        setDownloadStatus('error');
+        setIsLoading(false);
+        setDownloadError(errMsg);
+      }
+      return null;
+    }
+  }, [API_BASE_URL, attachProgressiveStream, loadHlsStream, resolveHlsStreamUrl]);
+
+  // Polling de estado cada 2 segundos mientras isDownloading es true
+  useEffect(() => {
+    if (!isDownloading || !downloadJobId) {
+      if (downloadPollIntervalRef.current) {
+        clearInterval(downloadPollIntervalRef.current);
+        downloadPollIntervalRef.current = null;
+      }
+      return;
+    }
+
+    // Consulta inmediata y sondeo periódico cada 2 segundos
+    checkDownloadStatus(downloadJobId);
+
+    downloadPollIntervalRef.current = setInterval(() => {
+      checkDownloadStatus(downloadJobId);
+    }, 2000);
+
+    return () => {
+      if (downloadPollIntervalRef.current) {
+        clearInterval(downloadPollIntervalRef.current);
+        downloadPollIntervalRef.current = null;
+      }
+    };
+  }, [isDownloading, downloadJobId, checkDownloadStatus]);
+
+  // Función handlePlayClick actualizada para integrar el Motor de Clon FlixGrab
+  const handlePlayClick = useCallback(async () => {
+    const video = videoRef.current;
+
+    // Si ya hay un video cargado y listo (local, DRM o descarga completada), reanudar reproducción
+    if (
+      video &&
+      video.src &&
+      !video.error &&
+      (downloadStatus === 'ready' || (!currentDownloadUrl && !downloadJobId && downloadStatus !== 'error'))
+    ) {
+      try {
+        await video.play();
+        setIsPlaying(true);
+      } catch (err) {
+        console.warn('[VideoPlayer] No se pudo iniciar/reanudar la reproducción:', err?.name);
+      }
+      return;
+    }
+
+    // Si ya hay un job de descarga activo, consultar su estado
+    if (downloadJobId && downloadStatus !== 'error') {
+      await checkDownloadStatus(downloadJobId);
+      if (video && video.src && video.paused) {
+        video.play().then(() => setIsPlaying(true)).catch(() => {});
+      }
+      return;
+    }
+
+    // Si no hay job activo, solicitar la descarga a POST /api/download/request
+    const targetDownloadUrl = currentDownloadUrl || activeMedia?.stream_url || title?.stream_url || '';
+    if (!targetDownloadUrl && !resolvedTitleId) {
+      if (video && video.src) {
+        video.play().then(() => setIsPlaying(true)).catch(() => {});
+      }
+      return;
+    }
+
+    try {
+      setDownloadError(null);
+      setPlaybackError(null);
+      setDownloadStatus('downloading');
+      setDownloadPhase('QUEUED');
+      setDownloadProgress(0);
+      setIsDownloading(true);
+      progressiveSourceLoadedRef.current = null;
+      hlsSourceLoadedRef.current = null;
+
+      const res = await api.post('/download/request', {
+        title_id: resolvedTitleId,
+        download_url: targetDownloadUrl,
+        source_url: targetDownloadUrl,
+        content_id: resolvedTitleId ? String(resolvedTitleId) : (activeMedia?.id ? String(activeMedia.id) : undefined),
+        title: activeMedia?.name || activeMedia?.title || title?.name,
+        provider: activeMedia?.provider || title?.provider || 'flixgrab',
+      });
+
+      const data = res.data || {};
+      const job = data.job || {};
+      const returnedJobId = data.job_id || job.job_id || job.id || data.id || null;
+
+      if (!returnedJobId) {
+        throw new Error(data.message || 'El servidor no retornó un jobId válido.');
+      }
+
+      const initialStatus = String(data.status || job.status || 'QUEUED').toUpperCase();
+      const initialProgress = Number(data.progress ?? job.progress ?? 0);
+      const safeProgress = Number.isFinite(initialProgress) ? Math.max(0, Math.min(100, initialProgress)) : 0;
+
+      setDownloadJobId(returnedJobId);
+      setDownloadProgress(safeProgress);
+      setDownloadPhase(initialStatus);
+
+      if (initialStatus === 'READY') {
+        setIsDownloading(false);
+        setDownloadStatus('ready');
+        const hlsUrl = resolveHlsStreamUrl(data, returnedJobId);
+        if (hlsUrl) {
+          hlsSourceLoadedRef.current = hlsUrl;
+          setSourceType('LOCAL-HLS');
+          loadHlsStream(hlsUrl, 0);
+        }
+      } else {
+        setIsDownloading(true);
+        setDownloadStatus('downloading');
+        if (initialStatus === 'DOWNLOADING' || initialStatus === 'PROCESSING') {
+          attachProgressiveStream(returnedJobId);
+        }
+      }
+    } catch (err) {
+      console.error('[VideoPlayer][FlixGrab] Error en POST /api/download/request:', err);
+      setIsDownloading(false);
+      setDownloadStatus('error');
+      setDownloadPhase('ERROR');
+      setIsLoading(false);
+      setDownloadError(
+        err?.response?.data?.message ||
+        err?.message ||
+        'No se pudo iniciar la descarga con el motor FlixGrab.'
+      );
+    }
+  }, [
+    activeMedia?.id,
+    activeMedia?.name,
+    activeMedia?.provider,
+    activeMedia?.stream_url,
+    activeMedia?.title,
+    attachProgressiveStream,
+    checkDownloadStatus,
+    currentDownloadUrl,
+    downloadJobId,
+    downloadStatus,
+    loadHlsStream,
+    resolveHlsStreamUrl,
+    resolvedTitleId,
+    title?.name,
+    title?.provider,
+    title?.stream_url,
+  ]);
+
   // Inicialización de Reproducción (Shaka Player para DRM o HLS.js / Direct Play para streams estándar)
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || (!streamUrl && !targetItemId && !(isDrmContent && resolvedDrmUrl))) return;
+    if (!video) return;
+    if (!streamUrl && !targetItemId && !(isDrmContent && resolvedDrmUrl)) {
+      if (currentDownloadUrl) {
+        setIsLoading(false);
+      }
+      return;
+    }
 
     let resumeSeconds = initialTime || 0;
     let isCancelled = false;
@@ -967,212 +1524,25 @@ const VideoPlayer = ({
         return;
       }
 
-      cleanupMediaInstance();
-      setPlaybackMode('hls');
-
-      if (Hls.isSupported()) {
-        const hls = new Hls({
-          capLevelToPlayerSize: true,
-          autoStartLoad: true,
-          loader: EmbyHlsLoader,
-          fLoader: EmbyHlsLoader,
-          pLoader: EmbyHlsLoader,
-          xhrSetup: function (xhr, url) {
-            const token = window.__FLIXHN_ACTIVE_API_KEY__ || apiKey;
-            if (token) {
-              xhr.setRequestHeader('X-Emby-Token', token);
-              xhr.setRequestHeader('X-MediaBrowser-Token', token);
-            }
-          },
-        });
-        hlsRef.current = hls;
-
-        hls.loadSource(hlsSourceUrl);
-        hls.attachMedia(video);
-
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (isCancelled) return;
-          setIsLoading(false);
-
-          // Niveles de Calidad HLS dinámicos (Punto 4)
-          if (hls.levels && hls.levels.length > 0) {
-            const lvls = hls.levels.map((lvl, index) => {
-              const h = lvl.height || 0;
-              let label = h > 0 ? `${h}p` : `${Math.round((lvl.bitrate || 0) / 1000)}k`;
-              if (h >= 2160) label = '4K (2160p)';
-              else if (h >= 1440) label = '2K (1440p)';
-              else if (h >= 1080) label = '1080p';
-              else if (h >= 720) label = '720p';
-              else if (h >= 480) label = '480p';
-              return { id: index, height: h, bitrate: lvl.bitrate, label };
-            });
-            setQualityLevels(lvls);
-            const current = hls.currentLevel;
-            if (current >= 0 && lvls[current]) {
-              setActiveResolution(lvls[current].label);
-            } else if (lvls[0]) {
-              setActiveResolution(lvls[0].label);
-            }
-          }
-
-          // Pistas de Audio HLS
-          if (hls.audioTracks && hls.audioTracks.length > 0) {
-            setAudioTracks(hls.audioTracks.map((t, idx) => ({
-              id: idx,
-              name: t.name || `Pista ${idx + 1}`,
-              lang: t.lang || 'es',
-            })));
-            setCurrentAudioTrack(hls.audioTrack || 0);
-          }
-
-          // Subtítulos HLS
-          if (hls.subtitleTracks && hls.subtitleTracks.length > 0) {
-            setSubtitleTracks(hls.subtitleTracks.map((s, idx) => ({
-              id: idx,
-              name: s.name || `Subtítulo ${idx + 1}`,
-            })));
-          }
-
-          if (resumeSeconds > 0) {
-            video.currentTime = resumeSeconds;
-          }
-
-          video.playbackRate = playbackSpeed;
-          video.play().then(() => {
-            if (!isCancelled) setIsPlaying(true);
-          }).catch(() => {});
-        });
-
-        // Escuchar cambios de nivel de resolución en tiempo real (Punto 4)
-        hls.on(Hls.Events.LEVEL_SWITCHED, (event, data) => {
-          if (hls.levels && hls.levels[data.level]) {
-            const h = hls.levels[data.level].height || 0;
-            let label = h > 0 ? `${h}p` : 'Auto';
-            if (h >= 2160) label = '4K';
-            else if (h >= 1080) label = '1080p';
-            else if (h >= 720) label = '720p';
-            else if (h >= 480) label = '480p';
-            setActiveResolution(label);
-          }
-        });
-
-        let mediaRecoveryCount = 0;
-        hls.on(Hls.Events.ERROR, (event, data) => {
-          if (data.fatal) {
-            switch (data.type) {
-              case Hls.ErrorTypes.NETWORK_ERROR:
-                console.warn('Error de red HLS fatal, reintentando carga...', data);
-                hls.startLoad();
-                break;
-              case Hls.ErrorTypes.MEDIA_ERROR:
-                mediaRecoveryCount++;
-                if (mediaRecoveryCount === 1) {
-                  console.warn('Error de medios HLS (intento 1/2), recuperando...');
-                  hls.recoverMediaError();
-                } else if (mediaRecoveryCount === 2) {
-                  console.warn('Error de medios HLS (intento 2/2), intercambiando audio codec...');
-                  hls.swapAudioCodec();
-                  hls.recoverMediaError();
-                } else {
-                  console.warn('Falla irrecuperable en HLS MSE. Conmutando automáticamente a stream progresivo MP4 directo...');
-                  const fallbackUrl = fallbackProgressiveUrlRef.current || (progressiveInfo.jobId ? `${API_BASE_URL}/api/streaming/progressive/${progressiveInfo.jobId}` : null);
-                  if (fallbackUrl && videoRef.current) {
-                    switchToProgressiveFallback(fallbackUrl);
-                  } else {
-                    setIsLoading(false);
-                    setPlaybackError('Error de decodificación en el flujo HLS.');
-                  }
-                }
-                break;
-              default:
-                console.warn('Error HLS fatal no recuperable:', data);
-                const fallbackUrl = fallbackProgressiveUrlRef.current || (progressiveInfo.jobId ? `${API_BASE_URL}/api/streaming/progressive/${progressiveInfo.jobId}` : null);
-                if (fallbackUrl && videoRef.current) {
-                  switchToProgressiveFallback(fallbackUrl);
-                } else {
-                  setIsLoading(false);
-                  setPlaybackError('No se pudo procesar la transmisión desde el servidor de medios.');
-                }
-                break;
-            }
-          }
-        });
-      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        // Soporte nativo HLS para Safari / iOS
-        video.src = hlsSourceUrl;
-        video.addEventListener('loadedmetadata', () => {
-          if (isCancelled) return;
-          setIsLoading(false);
-          if (resumeSeconds > 0) video.currentTime = resumeSeconds;
-          video.playbackRate = playbackSpeed;
-          video.play().then(() => {
-            if (!isCancelled) setIsPlaying(true);
-          }).catch(() => {});
-        }, { once: true });
-      }
+      loadHlsStream(hlsSourceUrl, resumeSeconds, () => isCancelled);
     };
 
     
-    // Función de sondeo en tiempo real para descargas progresivas FlixGrab
-    const startProgressivePolling = (jobId, initialStreamUrl = null) => {
-      if (progressiveTimerRef.current) {
-        clearInterval(progressiveTimerRef.current);
+    // Sincroniza cualquier descarga FlixGrab detectada en initializeStream con el estado unificado y el polling useEffect
+    const startProgressivePolling = (jobId, initialStreamUrl = null, initialStatus = 'DOWNLOADING', initialProgress = 0) => {
+      if (!jobId || isCancelled) return;
+      const upperStatus = String(initialStatus || 'DOWNLOADING').toUpperCase();
+      setDownloadJobId(jobId);
+      setDownloadProgress(Number.isFinite(Number(initialProgress)) ? Number(initialProgress) : 0);
+      setDownloadPhase(upperStatus);
+      setDownloadError(null);
+      setDownloadStatus('downloading');
+      setIsDownloading(true);
+      if (upperStatus === 'DOWNLOADING' || upperStatus === 'PROCESSING') {
+        attachProgressiveStream(jobId);
+      } else if (initialStreamUrl && !video.src) {
+        fallbackProgressiveUrlRef.current = `${API_BASE_URL}/api/streaming/progressive/${jobId}`;
       }
-      progressiveTimerRef.current = setInterval(async () => {
-        if (isCancelled) return;
-        try {
-          const res = await api.get(`/download/${jobId}/status`);
-          if (res.data?.success && res.data.job) {
-            const j = res.data.job;
-            const progDirect = res.data?.progressive_url || res.data?.direct_url || (j.id ? `${API_BASE_URL}/api/streaming/progressive/${j.id}` : `${API_BASE_URL}/api/streaming/progressive/${jobId}`);
-            const liveStream = progDirect || res.data.stream_url || initialStreamUrl;
-            fallbackProgressiveUrlRef.current = `${progDirect}${progDirect.includes('?') ? '&' : '?'}transcode=1`;
-            setProgressiveInfo((prev) => ({
-              ...prev,
-              active: true,
-              jobId: jobId,
-              status: j.status,
-              progress: j.progress || 0,
-              downloadSpeed: j.download_speed || '0.0 MB/s',
-              eta: j.eta || '--:--',
-              segmentsReady: j.segments_ready || 0,
-              canPlayProgressive: Boolean(j.can_play_progressive || j.status === 'READY'),
-              streamUrl: liveStream || prev.streamUrl,
-            }));
-
-            // Iniciar reproducción progresiva en caliente o directa al estar disponible
-            if ((j.can_play_progressive || j.status === 'READY') && liveStream && !hlsRef.current && !video.src) {
-              const isHls = liveStream.includes('.m3u8') || liveStream.includes('/hls/');
-              if (isHls) {
-                setPlaybackMode('hls');
-                setSourceType('PROGRESSIVE-HLS');
-                startHlsPlayback(liveStream);
-              } else {
-                setPlaybackMode('direct');
-                setSourceType('LOCAL-HLS');
-                video.src = liveStream;
-                video.load();
-                video.play().then(() => {
-                  if (!isCancelled) setIsPlaying(true);
-                }).catch(() => {});
-                setIsLoading(false);
-              }
-            }
-
-            // Si finalizó completamente (READY)
-            if (j.status === 'READY') {
-              if (progressiveTimerRef.current) {
-                clearInterval(progressiveTimerRef.current);
-              }
-              setTimeout(() => {
-                setProgressiveInfo((prev) => ({ ...prev, active: false }));
-              }, 5000);
-            }
-          }
-        } catch (e) {
-          console.debug('Error en sondeo de FlixGrab:', e);
-        }
-      }, 2000);
     };
 
     // handleCancelDownload está disponible a nivel de componente
@@ -1232,19 +1602,12 @@ const VideoPlayer = ({
                 streamUrl: liveUrl,
               });
 
-              setPlaybackMode('direct');
-              setSourceType('LOCAL-DIRECT');
-              video.src = liveUrl;
-              video.load();
-              video.play().then(() => {
-                if (!isCancelled) {
-                  setIsPlaying(true);
-                  setIsLoading(false);
-                }
-              }).catch(() => {
+              if (serverAvailability.status === 'DOWNLOADING' || serverAvailability.status === 'PROCESSING') {
+                attachProgressiveStream(currentJobId);
+              } else {
                 setIsLoading(false);
-              });
-              startProgressivePolling(currentJobId, liveUrl);
+              }
+              startProgressivePolling(currentJobId, liveUrl, serverAvailability.status, serverAvailability.progress || 0);
               return;
             }
 
@@ -1270,32 +1633,37 @@ const VideoPlayer = ({
               return;
             }
 
-            // Contenido remoto disponible que cuenta con source_url o es fuente autorizada
-            const sourceUrlToUse = activeMedia?.source_url || serverAvailability?.source_url;
+            // Contenido remoto disponible que cuenta con download_url / source_url o es fuente autorizada
+            const sourceUrlToUse = activeMedia?.download_url || title?.download_url || activeMedia?.source_url || serverAvailability?.source_url;
             if (serverAvailability.status === 'REMOTE' && sourceUrlToUse) {
               setIsLoading(true);
               const reqRes = await api.post('/download/request', {
+                title_id: resolvedTitleId,
+                download_url: sourceUrlToUse,
                 source_url: sourceUrlToUse,
                 title: activeMedia.name || activeMedia.title,
                 content_id: String(mediaIdToCheck),
                 provider: activeMedia.provider || 'flixgrab',
                 priority: 1,
               });
-              if (reqRes.data?.job) {
-                const j = reqRes.data.job;
+              if (reqRes.data?.job || reqRes.data?.job_id) {
+                const j = reqRes.data.job || {};
+                const jId = reqRes.data.job_id || j.job_id || j.id;
+                const jStatus = j.status || reqRes.data.status || 'QUEUED';
+                const jProgress = j.progress ?? reqRes.data.progress ?? 0;
                 setProgressiveInfo({
                   active: true,
-                  jobId: j.job_id || j.id,
-                  status: j.status,
-                  progress: j.progress || 0,
+                  jobId: jId,
+                  status: jStatus,
+                  progress: jProgress,
                   downloadSpeed: j.download_speed || 'Iniciando...',
                   eta: j.eta || '--:--',
                   segmentsReady: j.segments_ready || 0,
-                  canPlayProgressive: false,
+                  canPlayProgressive: Boolean(j.can_play_progressive),
                   streamUrl: null,
                 });
                 setIsLoading(false);
-                startProgressivePolling(j.job_id || j.id);
+                startProgressivePolling(jId, null, jStatus, jProgress);
                 return;
               }
             }
@@ -1658,9 +2026,12 @@ const VideoPlayer = ({
             direct_url: `${cleanBase}/emby/Videos/${targetItemId}/stream?static=true&MediaSourceId=${targetItemId}&DeviceId=flixhn-web-client&api_key=${activeKey}`,
           };
         } else {
-          // Si no es Emby y tampoco es un archivo local físico verificado
+          // Si no es Emby ni archivo local físico verificado, pero posee download_url FlixGrab, esperar clic en Reproducir
           if (!isLocalMedia) {
             setIsLoading(false);
+            if (currentDownloadUrl) {
+              return;
+            }
             setPlaybackError('El archivo físico de este título no se encuentra en el almacenamiento local del servidor ni cuenta con flujo de transmisión activo.');
             return;
           }
@@ -1930,6 +2301,9 @@ const VideoPlayer = ({
     drmConfig,
     cleanupMediaInstance,
     cleanupShaka,
+    currentDownloadUrl,
+    attachProgressiveStream,
+    loadHlsStream,
   ]);
 
   // Actualización de tiempo y barra de progreso
@@ -1948,20 +2322,17 @@ const VideoPlayer = ({
     }
   };
 
-  // Alternar Reproducción / Pausa
-  const togglePlay = () => {
+  // Alternar Reproducción / Pausa (delegando el inicio/descarga FlixGrab a handlePlayClick)
+  const togglePlay = useCallback(() => {
     const video = videoRef.current;
-    if (video) {
-      if (video.paused) {
-        video.play();
-        setIsPlaying(true);
-      } else {
-        video.pause();
-        setIsPlaying(false);
-        syncProgress(video.currentTime, video.duration);
-      }
+    if (video && !video.paused) {
+      video.pause();
+      setIsPlaying(false);
+      syncProgress(video.currentTime, video.duration);
+    } else {
+      handlePlayClick();
     }
-  };
+  }, [handlePlayClick, syncProgress]);
 
   // Adelantar / Retroceder 10 segundos
   const handleSkip = (seconds) => {
@@ -2157,6 +2528,14 @@ const VideoPlayer = ({
       clearInterval(syncIntervalRef.current);
       syncIntervalRef.current = null;
     }
+    if (downloadPollIntervalRef.current) {
+      clearInterval(downloadPollIntervalRef.current);
+      downloadPollIntervalRef.current = null;
+    }
+    if (progressiveTimerRef.current) {
+      clearInterval(progressiveTimerRef.current);
+      progressiveTimerRef.current = null;
+    }
     cleanupHls();
     cleanupShaka();
     if (videoRef.current) {
@@ -2204,7 +2583,7 @@ const VideoPlayer = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isPlaying, showEpisodeDrawer, showAudioMenu, showSpeedMenu, handleClose]);
+  }, [isPlaying, showEpisodeDrawer, showAudioMenu, showSpeedMenu, handleClose, togglePlay]);
 
   // Texto central: Título + T[X] E[Y] - Nombre del Episodio
   const episodeLabel = currentEpisode
@@ -2272,9 +2651,9 @@ const VideoPlayer = ({
       />
 
       {/* Botón Central de Reproducción si el navegador pausó o espera interacción */}
-      {!isPlaying && !isLoading && !isDrmLoading && !playbackError && sourceType !== 'OTT-EXTERNAL' && (
+      {!isPlaying && !isLoading && !isDrmLoading && !isDownloading && !playbackError && downloadStatus !== 'error' && sourceType !== 'OTT-EXTERNAL' && (
         <button
-          onClick={togglePlay}
+          onClick={handlePlayClick}
           className="absolute inset-0 flex items-center justify-center bg-black/20 hover:bg-black/35 transition-colors z-20 cursor-pointer group"
           title="Reproducir"
           type="button"
@@ -2286,7 +2665,7 @@ const VideoPlayer = ({
       )}
 
       {/* Indicador de Carga (estándar y estado de licencia DRM) */}
-      {(isLoading || isDrmLoading) && !playbackError && (
+      {(isLoading || isDrmLoading) && !isDownloading && !playbackError && downloadStatus !== 'error' && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/60 backdrop-blur-[2px] pointer-events-none z-30">
           <div className="w-16 h-16 border-4 border-[#E50914] border-t-transparent rounded-full animate-spin"></div>
           {(isDrmLoading || loadingMessage) && (
@@ -2297,6 +2676,130 @@ const VideoPlayer = ({
               </span>
             </div>
           )}
+        </div>
+      )}
+
+      {/* UI de Descarga FlixGrab: Overlay completo mientras inicia / Barra flotante durante reproducción progresiva */}
+      {isDownloading && downloadStatus !== 'error' && (
+        isPlaying ? (
+          <div className="absolute top-6 left-1/2 -translate-x-1/2 z-40 w-[92%] max-w-md pointer-events-auto select-none animate-fadeIn">
+            <div className="rounded-xl bg-zinc-950/85 border border-zinc-700/80 backdrop-blur-md px-4 py-3 shadow-2xl">
+              <div className="flex items-center justify-between gap-3 text-xs mb-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <DownloadCloud className="w-4 h-4 text-[#E50914] animate-pulse shrink-0" />
+                  <span className="font-semibold text-zinc-100 truncate">
+                    {downloadPhase === 'PROCESSING'
+                      ? 'Procesando stream HLS...'
+                      : 'Descargando en segundo plano (Reproducción progresiva)'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono font-bold text-[#E50914]">
+                    {Number(downloadProgress || 0).toFixed(1)}%
+                  </span>
+                  <button
+                    onClick={handleCancelDownload}
+                    title="Cancelar descarga"
+                    className="text-zinc-400 hover:text-red-400 transition-colors p-0.5 cursor-pointer"
+                    type="button"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-[#E50914] to-red-400 rounded-full transition-all duration-500 ease-out"
+                  style={{ width: `${Math.min(100, Math.max(0, Number(downloadProgress || 0)))}%` }}
+                />
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/75 backdrop-blur-sm p-6 select-none">
+            <div className="w-full max-w-md rounded-2xl bg-zinc-950/95 border border-zinc-800 p-6 shadow-2xl space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-full bg-[#E50914]/15 border border-[#E50914]/40 flex items-center justify-center">
+                    <DownloadCloud className="w-5 h-5 text-[#E50914] animate-pulse" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white tracking-wide">
+                      Motor FlixGrab
+                    </h3>
+                    <p className="text-xs text-zinc-400">
+                      {downloadPhase === 'QUEUED'
+                        ? 'En cola de descarga...'
+                        : downloadPhase === 'PROCESSING'
+                        ? 'Procesando segmentos HLS...'
+                        : 'Descargando y preparando stream progresivo...'}
+                    </p>
+                  </div>
+                </div>
+                <span className="text-lg font-mono font-bold text-[#E50914]">
+                  {Number(downloadProgress || 0).toFixed(1)}%
+                </span>
+              </div>
+
+              <div className="w-full h-2.5 bg-zinc-800 rounded-full overflow-hidden shadow-inner">
+                <div
+                  className="h-full bg-gradient-to-r from-[#E50914] via-red-500 to-rose-400 rounded-full transition-all duration-500 ease-out"
+                  style={{ width: `${Math.min(100, Math.max(0, Number(downloadProgress || 0)))}%` }}
+                />
+              </div>
+
+              <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400 pt-1">
+                <span>
+                  {progressiveInfo.downloadSpeed && progressiveInfo.downloadSpeed !== '0.0 MB/s'
+                    ? `Velocidad: ${progressiveInfo.downloadSpeed}`
+                    : 'Conectando con el motor...'}
+                </span>
+                {progressiveInfo.eta && progressiveInfo.eta !== '--:--' && (
+                  <span>ETA: {progressiveInfo.eta}</span>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-800/80">
+                <button
+                  onClick={handleCancelDownload}
+                  className="px-4 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-semibold text-zinc-200 transition-colors cursor-pointer"
+                  type="button"
+                >
+                  Cancelar Descarga
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+      )}
+
+      {/* Mensaje de Error de Descarga FlixGrab */}
+      {downloadStatus === 'error' && sourceType !== 'OTT-EXTERNAL' && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/90 backdrop-blur-sm z-50 p-6 text-center">
+          <div className="w-16 h-16 rounded-full bg-red-950/80 border border-red-600/50 flex items-center justify-center text-red-500 mb-4 shadow-lg">
+            <AlertCircle className="w-8 h-8" />
+          </div>
+          <h2 className="text-xl font-bold text-white mb-2">Error en la Descarga FlixGrab</h2>
+          <p className="text-sm text-neutral-300 max-w-md mb-6">
+            {downloadError || 'No se pudo completar la descarga del video. Verifica la conexión o inténtalo nuevamente.'}
+          </p>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={handlePlayClick}
+              className="px-6 py-2.5 bg-[#E50914] hover:bg-red-700 text-white font-semibold rounded-md transition-all shadow-lg active:scale-95 cursor-pointer flex items-center gap-2"
+              type="button"
+            >
+              <Play className="w-4 h-4 fill-white" />
+              Reintentar
+            </button>
+            <button
+              onClick={handleClose}
+              className="px-5 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium rounded-md transition-all cursor-pointer"
+              type="button"
+            >
+              Volver al Catálogo
+            </button>
+          </div>
         </div>
       )}
 
@@ -2451,7 +2954,7 @@ const VideoPlayer = ({
           <div className="flex items-center gap-3 md:gap-5">
             {/* Play / Pausa */}
             <button
-              onClick={togglePlay}
+              onClick={isPlaying ? togglePlay : handlePlayClick}
               className="text-white hover:text-[#E50914] transition-colors p-1 cursor-pointer"
               title={isPlaying ? 'Pausa (Espacio)' : 'Reproducir (Espacio)'}
               type="button"

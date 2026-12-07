@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Models\DownloadJob;
 use App\Models\Title;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -50,25 +51,52 @@ class ProcessMediaDownload implements ShouldQueue
     ) {}
 
     /**
-     * Ejecuta el flujo completo: descarga (downloader.py) -> conversión HLS (converter.py) -> actualización en BD.
+     * Ejecuta el flujo completo:
+     * 1) Registrar/actualizar DownloadJob en estado DOWNLOADING.
+     * 2) Descargar video en segundo plano con downloader.py usando Process::start().
+     * 3) Convertir MP4 a HLS con converter.py en media/movies/<titleId>/.
+     * 4) Actualizar DownloadJob a READY guardando local_path y hls_path.
      */
     public function handle(): void
     {
+        $titleIdInt = (int) $this->titleId;
         $safeTitleId = $this->sanitizeTitleId((string) $this->titleId);
         $workingDir = $this->resolveWorkingDirectory();
         $pythonBin = $this->resolvePythonBinary($workingDir);
 
-        Log::info('ProcessMediaDownload: Iniciando procesamiento multimedia.', [
-            'title_id' => $this->titleId,
+        // 1. Buscar o crear el registro DownloadJob con estado DOWNLOADING
+        $title = Title::find($titleIdInt);
+
+        $downloadJob = DownloadJob::updateOrCreate(
+            [
+                'title_id' => $titleIdInt,
+                'download_url' => $this->url,
+            ],
+            [
+                'title' => $title?->name,
+                'provider' => 'ottsync',
+                'status' => DownloadJob::STATUS_DOWNLOADING,
+                'progress' => 0.0,
+                'local_path' => null,
+                'hls_path' => null,
+                'bytes_downloaded' => 0,
+                'total_bytes' => null,
+                'error_message' => null,
+                'started_at' => now(),
+                'completed_at' => null,
+            ]
+        );
+
+        Log::info('ProcessMediaDownload: Iniciando descarga y conversión multimedia.', [
+            'download_job_id' => $downloadJob->id,
+            'title_id' => $titleIdInt,
             'url' => $this->url,
             'working_dir' => $workingDir,
             'python' => $pythonBin,
         ]);
 
         try {
-            $this->updateTitleStatus('DOWNLOADING');
-
-            // 1. Verificar existencia de scripts Python
+            // 2. Verificar existencia de scripts Python
             $downloaderScript = $workingDir . DIRECTORY_SEPARATOR . 'downloader.py';
             $converterScript = $workingDir . DIRECTORY_SEPARATOR . 'converter.py';
 
@@ -79,18 +107,29 @@ class ProcessMediaDownload implements ShouldQueue
                 throw new RuntimeException("No se encontró el script converter.py en: {$workingDir}");
             }
 
-            // 2. Ejecutar python downloader.py <url> <titleId> en segundo plano con Process::start()
+            // 3. Ejecutar python downloader.py <url> <titleId> en segundo plano con Process::start()
             $downloadProcess = Process::path($workingDir)
                 ->timeout(self::DOWNLOAD_MAX_WAIT_SECONDS)
                 ->start([$pythonBin, 'downloader.py', $this->url, (string) $this->titleId]);
 
-            // 3. Bucle de espera mientras el proceso de descarga está en ejecución
+            // 4. Esperar a que termine la descarga monitoreando temp_downloads/
             $startedAt = time();
+            $lastReportedBytes = 0;
+
             while ($downloadProcess->running()) {
                 if ((time() - $startedAt) > self::DOWNLOAD_MAX_WAIT_SECONDS) {
                     throw new RuntimeException(
-                        "Tiempo de espera agotado descargando el título #{$this->titleId}."
+                        "Tiempo de espera agotado descargando el título #{$titleIdInt}."
                     );
+                }
+
+                // Actualizar bytes_downloaded en vivo si el archivo .part está creciendo
+                $partialBytes = $this->measureTempDownloadBytes($workingDir, $safeTitleId);
+                if ($partialBytes > $lastReportedBytes) {
+                    $lastReportedBytes = $partialBytes;
+                    $downloadJob->update([
+                        'bytes_downloaded' => $partialBytes,
+                    ]);
                 }
 
                 sleep(self::POLL_INTERVAL_SECONDS);
@@ -108,22 +147,30 @@ class ProcessMediaDownload implements ShouldQueue
             $downloadedFile = $this->findDownloadedFile($workingDir, $safeTitleId);
             if ($downloadedFile === null || !File::exists($downloadedFile) || File::size($downloadedFile) === 0) {
                 throw new RuntimeException(
-                    "La descarga finalizó pero no se encontró un archivo válido en temp_downloads/ para el título #{$this->titleId}."
+                    "La descarga finalizó pero no se encontró un archivo válido en temp_downloads/ para el título #{$titleIdInt}."
                 );
             }
 
-            Log::info('ProcessMediaDownload: Descarga completada.', [
-                'title_id' => $this->titleId,
-                'file' => $downloadedFile,
-                'size_bytes' => File::size($downloadedFile),
-            ]);
-
-            $this->updateTitleStatus('CONVERTING');
-
-            // 4. Ejecutar python converter.py <ruta_archivo_mp4> media/movies/<titleId>/
+            $fileSize = (int) File::size($downloadedFile);
             $relativeInputFile = 'temp_downloads/' . basename($downloadedFile);
             $relativeOutputDir = "media/movies/{$safeTitleId}/";
 
+            $downloadJob->update([
+                'status' => DownloadJob::STATUS_PROCESSING,
+                'local_path' => $relativeInputFile,
+                'bytes_downloaded' => $fileSize,
+                'total_bytes' => $fileSize,
+                'progress' => 50.0,
+            ]);
+
+            Log::info('ProcessMediaDownload: Descarga completada; iniciando conversión HLS.', [
+                'download_job_id' => $downloadJob->id,
+                'title_id' => $titleIdInt,
+                'local_path' => $relativeInputFile,
+                'size_bytes' => $fileSize,
+            ]);
+
+            // 5. Ejecutar python converter.py <ruta_archivo_mp4> media/movies/<titleId>/
             $convertResult = Process::path($workingDir)
                 ->timeout(self::CONVERSION_TIMEOUT_SECONDS)
                 ->run([$pythonBin, 'converter.py', $relativeInputFile, $relativeOutputDir]);
@@ -135,12 +182,12 @@ class ProcessMediaDownload implements ShouldQueue
                 );
             }
 
-            // Validar que el manifiesto HLS se haya generado correctamente
-            $hlsManifestFullPath = $workingDir
+            // Validar que el manifiesto index.m3u8 se haya generado correctamente
+            $hlsOutputFullDir = $workingDir
                 . DIRECTORY_SEPARATOR . 'media'
                 . DIRECTORY_SEPARATOR . 'movies'
-                . DIRECTORY_SEPARATOR . $safeTitleId
-                . DIRECTORY_SEPARATOR . 'index.m3u8';
+                . DIRECTORY_SEPARATOR . $safeTitleId;
+            $hlsManifestFullPath = $hlsOutputFullDir . DIRECTORY_SEPARATOR . 'index.m3u8';
 
             if (!File::exists($hlsManifestFullPath) || File::size($hlsManifestFullPath) === 0) {
                 throw new RuntimeException(
@@ -148,29 +195,51 @@ class ProcessMediaDownload implements ShouldQueue
                 );
             }
 
-            // 5. Actualizar el estado y rutas del título en la base de datos a READY / LOCAL
             $hlsRelativePath = "media/movies/{$safeTitleId}/index.m3u8";
-            $this->markTitleAsReady($hlsRelativePath);
+            $segmentsCount = count(glob($hlsOutputFullDir . DIRECTORY_SEPARATOR . '*.ts') ?: []);
 
-            // 6. Limpiar el archivo temporal de temp_downloads/ una vez convertido
+            // 6. Actualizar el DownloadJob a READY guardando local_path y hls_path
+            $downloadJob->update([
+                'status' => DownloadJob::STATUS_READY,
+                'progress' => 100.0,
+                'local_path' => $relativeInputFile,
+                'hls_path' => $hlsRelativePath,
+                'bytes_downloaded' => $fileSize,
+                'total_bytes' => $fileSize,
+                'segments_ready' => $segmentsCount,
+                'can_play_progressive' => true,
+                'error_message' => null,
+                'completed_at' => now(),
+            ]);
+
+            // Actualizar las rutas locales en el modelo Title
+            $this->markTitleAsReady($title, $hlsRelativePath);
+
+            // Limpiar el archivo temporal .mp4 una vez confirmada la salida HLS
             if (File::exists($downloadedFile)) {
                 File::delete($downloadedFile);
             }
 
-            Log::info('ProcessMediaDownload: Procesamiento HLS completado y título marcado como READY.', [
-                'title_id' => $this->titleId,
+            Log::info('ProcessMediaDownload: Procesamiento HLS completado y DownloadJob marcado como READY.', [
+                'download_job_id' => $downloadJob->id,
+                'title_id' => $titleIdInt,
+                'local_path' => $relativeInputFile,
                 'hls_path' => $hlsRelativePath,
+                'segments_ready' => $segmentsCount,
             ]);
         } catch (Throwable $e) {
             Log::error('ProcessMediaDownload: Error durante el procesamiento multimedia.', [
-                'title_id' => $this->titleId,
+                'download_job_id' => $downloadJob->id,
+                'title_id' => $titleIdInt,
                 'url' => $this->url,
                 'error' => $e->getMessage(),
             ]);
 
-            $this->updateTitleStatus('FAILED');
+            $downloadJob->update([
+                'status' => DownloadJob::STATUS_ERROR,
+                'error_message' => mb_substr($e->getMessage(), 0, 65000),
+            ]);
 
-            // Re-lanzar la excepción para que la cola gestione los reintentos / failed_jobs
             throw $e;
         }
     }
@@ -180,13 +249,23 @@ class ProcessMediaDownload implements ShouldQueue
      */
     public function failed(?Throwable $exception): void
     {
-        Log::error('ProcessMediaDownload: Job falló definitivamente.', [
-            'title_id' => $this->titleId,
+        $titleIdInt = (int) $this->titleId;
+
+        Log::error('ProcessMediaDownload: El Job falló definitivamente.', [
+            'title_id' => $titleIdInt,
             'url' => $this->url,
             'error' => $exception?->getMessage(),
         ]);
 
-        $this->updateTitleStatus('FAILED');
+        DownloadJob::query()
+            ->where('title_id', $titleIdInt)
+            ->where('download_url', $this->url)
+            ->latest('id')
+            ->first()
+            ?->update([
+                'status' => DownloadJob::STATUS_ERROR,
+                'error_message' => mb_substr($exception?->getMessage() ?? 'Error desconocido en la cola.', 0, 65000),
+            ]);
     }
 
     /**
@@ -206,7 +285,7 @@ class ProcessMediaDownload implements ShouldQueue
      */
     private function resolvePythonBinary(string $workingDir): string
     {
-        $configured = env('PYTHON_BINARY');
+        $configured = config('flixgrab.python_binary') ?: env('PYTHON_BINARY');
         if (is_string($configured) && trim($configured) !== '') {
             return trim($configured);
         }
@@ -241,7 +320,33 @@ class ProcessMediaDownload implements ShouldQueue
     }
 
     /**
-     * Busca el archivo descargado por downloader.py dentro de temp_downloads/.
+     * Mide los bytes descargados actualmente (archivo temporal .part o final) en temp_downloads/.
+     */
+    private function measureTempDownloadBytes(string $workingDir, string $safeTitleId): int
+    {
+        $tempDir = $workingDir . DIRECTORY_SEPARATOR . 'temp_downloads';
+        if (!File::isDirectory($tempDir)) {
+            return 0;
+        }
+
+        $matches = array_merge([$tempDir . DIRECTORY_SEPARATOR . $safeTitleId], glob($tempDir . DIRECTORY_SEPARATOR . "{$safeTitleId}.*") ?: []);
+        $maxSize = 0;
+
+        foreach ($matches as $file) {
+            if (is_file($file)) {
+                clearstatcache(true, $file);
+                $size = (int) @filesize($file);
+                if ($size > $maxSize) {
+                    $maxSize = $size;
+                }
+            }
+        }
+
+        return $maxSize;
+    }
+
+    /**
+     * Busca el archivo final descargado por downloader.py dentro de temp_downloads/.
      */
     private function findDownloadedFile(string $workingDir, string $safeTitleId): ?string
     {
@@ -265,13 +370,12 @@ class ProcessMediaDownload implements ShouldQueue
     }
 
     /**
-     * Marca el título en la base de datos como READY / local y registra la ruta HLS.
+     * Actualiza las rutas de streaming local en el modelo Title cuando la conversión HLS termina.
      */
-    private function markTitleAsReady(string $hlsRelativePath): void
+    private function markTitleAsReady(?Title $title, string $hlsRelativePath): void
     {
-        $title = Title::find($this->titleId);
         if (!$title) {
-            Log::warning("ProcessMediaDownload: No se encontró el Title #{$this->titleId} para actualizar su estado.");
+            Log::warning("ProcessMediaDownload: No se encontró el Title #{$this->titleId} para actualizar su ruta HLS.");
             return;
         }
 
@@ -282,24 +386,9 @@ class ProcessMediaDownload implements ShouldQueue
         ];
 
         if (Schema::hasColumn('titles', 'status')) {
-            $attributes['status'] = 'READY';
+            $attributes['status'] = DownloadJob::STATUS_READY;
         }
 
         $title->forceFill($attributes)->save();
-    }
-
-    /**
-     * Actualiza únicamente la columna status si existe en la tabla titles.
-     */
-    private function updateTitleStatus(string $status): void
-    {
-        if (!Schema::hasColumn('titles', 'status')) {
-            return;
-        }
-
-        $title = Title::find($this->titleId);
-        if ($title) {
-            $title->forceFill(['status' => $status])->save();
-        }
     }
 }
