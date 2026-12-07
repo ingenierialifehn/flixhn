@@ -1,5 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback, useMemo } from 'react';
 import Hls from 'hls.js';
+import shaka from 'shaka-player';
 import {
   ArrowLeft,
   Play,
@@ -22,6 +23,7 @@ import {
   Clock,
   Zap,
   Sparkles,
+  ShieldCheck,
 } from 'lucide-react';
 import api from '../api/axios';
 import { useAuth } from '../context/AuthContext';
@@ -44,12 +46,66 @@ class EmbyHlsLoader extends (Hls.DefaultConfig?.loader || class {}) {
   }
 }
 
-const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime = 0, onBack, onClose }) => {
+// Traduce errores de Shaka Player (licencias DRM, red, manifiesto y decodificación) a mensajes legibles
+const formatShakaError = (error) => {
+  const err = error?.detail || error || {};
+  const category = err.category;
+  const code = err.code;
+  const ErrorCategory = shaka?.util?.Error?.Category || {};
+
+  if (category === ErrorCategory.DRM || (typeof code === 'number' && code >= 6000 && code < 7000)) {
+    switch (code) {
+      case 6001:
+        return 'Tu navegador no soporta el sistema DRM requerido (Widevine / FairPlay) o el nivel de seguridad exigido.';
+      case 6002:
+      case 6004:
+        return 'No se pudo inicializar el módulo de descifrado protegido (CDM) del navegador.';
+      case 6007:
+      case 6008:
+        return 'Error al solicitar o validar la licencia DRM. Verifica tus permisos de reproducción o la sesión activa.';
+      case 6010:
+      case 6012:
+        return 'Falta la configuración o el servidor de licencias DRM requerido para descifrar este stream.';
+      case 6014:
+        return 'La licencia DRM ha expirado. Cierra y vuelve a abrir el reproductor para renovarla.';
+      default:
+        return `Error de licencia DRM (código ${code || 'desconocido'}). No fue posible autorizar la reproducción protegida.`;
+    }
+  }
+
+  if (category === ErrorCategory.NETWORK || (typeof code === 'number' && code >= 1000 && code < 2000)) {
+    return `Error de red al cargar el stream DRM o su licencia (código ${code || 'red'}). Verifica la conexión o CORS.`;
+  }
+
+  if (category === ErrorCategory.MANIFEST || (typeof code === 'number' && code >= 4000 && code < 5000)) {
+    return `No se pudo interpretar el manifiesto del stream protegido (código ${code || 'manifiesto'}).`;
+  }
+
+  if (category === ErrorCategory.MEDIA || (typeof code === 'number' && code >= 3000 && code < 4000)) {
+    return `Error de decodificación multimedia en el contenido DRM (código ${code || 'media'}).`;
+  }
+
+  return err.message || `Error al reproducir contenido DRM con Shaka Player${code ? ` (código ${code})` : ''}.`;
+};
+
+const VideoPlayer = ({
+  title: initialTitle,
+  episode: initialEpisode,
+  titleId = null,
+  initialTime = 0,
+  isDRM = false,
+  drmUrl = null,
+  sourceType: propSourceType = null,
+  drmConfig = null,
+  onBack,
+  onClose,
+}) => {
   const { user, activeProfile } = useAuth();
   const isAdmin = user?.role === 'admin';
   const videoRef = useRef(null);
   const playerContainerRef = useRef(null);
   const hlsRef = useRef(null);
+  const shakaRef = useRef(null);
   const syncIntervalRef = useRef(null);
   const controlsTimeoutRef = useRef(null);
   const playSessionIdRef = useRef(null);
@@ -60,8 +116,28 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
   const [currentEpisode, setCurrentEpisode] = useState(initialEpisode);
   const [fullSeriesData, setFullSeriesData] = useState(null);
 
+  useEffect(() => {
+    setTitle(initialTitle);
+  }, [initialTitle]);
+
+  useEffect(() => {
+    setCurrentEpisode(initialEpisode);
+  }, [initialEpisode]);
+
   // Medio activo evaluado al inicio para evitar ReferenceError por Temporal Dead Zone
   const activeMedia = currentEpisode || title;
+  const resolvedTitleId = title?.id ?? titleId ?? null;
+
+  // Detección de contenido protegido con DRM basada en prop isDRM, prop sourceType o metadatos del título/episodio
+  const isDrmContent = useMemo(() => {
+    const incomingSourceType = propSourceType || activeMedia?.source_type || activeMedia?.playback_type || '';
+    return Boolean(
+      isDRM ||
+      activeMedia?.is_drm ||
+      activeMedia?.isDRM ||
+      (typeof incomingSourceType === 'string' && /drm/i.test(incomingSourceType))
+    );
+  }, [isDRM, propSourceType, activeMedia?.is_drm, activeMedia?.isDRM, activeMedia?.source_type, activeMedia?.playback_type]);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -72,9 +148,11 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [isLoading, setIsLoading] = useState(true);
+  const [isDrmLoading, setIsDrmLoading] = useState(false);
+  const [loadingMessage, setLoadingMessage] = useState('');
   const [playbackError, setPlaybackError] = useState(null);
-  const [playbackMode, setPlaybackMode] = useState('direct'); // 'direct' | 'hls'
-  const [sourceType, setSourceType] = useState('LOCAL-HLS'); // 'LOCAL-HLS' | 'OTT-HLS-AUTHORIZED' | 'OTT-DASH-AUTHORIZED' | 'OTT-EXTERNAL' | 'OTT-UNAVAILABLE'
+  const [playbackMode, setPlaybackMode] = useState(isDrmContent ? 'drm' : 'direct'); // 'direct' | 'hls' | 'drm'
+  const [sourceType, setSourceType] = useState(propSourceType || (isDrmContent ? 'DRM-HLS' : 'LOCAL-HLS')); // 'LOCAL-HLS' | 'DRM-HLS' | 'OTT-HLS-AUTHORIZED' | 'OTT-DASH-AUTHORIZED' | 'OTT-EXTERNAL' | 'OTT-UNAVAILABLE'
   const [ottPlaybackInfo, setOttPlaybackInfo] = useState(null);
 
   // Estado y telemetría para streaming progresivo inteligente FlixGrab
@@ -122,9 +200,24 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
     }
   }, []);
 
-  // Limpieza unificada de instancia de medios (HLS y Video) accesible en todo el componente
+  // Limpieza de instancia Shaka Player para liberar sesiones EME/DRM
+  const cleanupShaka = useCallback(() => {
+    if (shakaRef.current) {
+      const instance = shakaRef.current;
+      shakaRef.current = null;
+      try {
+        const destroyPromise = instance.destroy();
+        if (destroyPromise && typeof destroyPromise.catch === 'function') {
+          destroyPromise.catch(() => {});
+        }
+      } catch (e) {}
+    }
+  }, []);
+
+  // Limpieza unificada de instancia de medios (HLS, Shaka DRM y Video) accesible en todo el componente
   const cleanupMediaInstance = useCallback(() => {
     cleanupHls();
+    cleanupShaka();
     if (videoRef.current) {
       try {
         videoRef.current.pause();
@@ -132,7 +225,7 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
         videoRef.current.load();
       } catch (e) {}
     }
-  }, [cleanupHls]);
+  }, [cleanupHls, cleanupShaka]);
 
   // Conmutador fluido a stream progresivo MP4 sin interrupciones de reproducción
   const switchToProgressiveFallback = useCallback((fallbackUrl) => {
@@ -217,7 +310,7 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
 
   useTelemetryHeartbeat({
     mediaType: 'vod',
-    mediaId: currentEpisode?.id || title?.id,
+    mediaId: currentEpisode?.id || resolvedTitleId,
     title: mediaTitle,
     poster: mediaPoster,
     currentTime: () => videoRef.current?.currentTime || currentTime || 0,
@@ -241,7 +334,7 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
       if (typeof onClose === 'function') onClose();
       else if (typeof onBack === 'function') onBack();
     },
-    enabled: !!title,
+    enabled: Boolean(title || resolvedTitleId),
   });
 
   // Identificación estricta de Serie vs Película: Si es película NUNCA se trata como serie
@@ -563,11 +656,11 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
 
   // Sincronizar progreso con el Backend
   const syncProgress = useCallback(async (currentSecs, totalSecs) => {
-    if (!activeProfile || !title || !currentSecs || !totalSecs) return;
+    if (!activeProfile || !resolvedTitleId || !currentSecs || !totalSecs) return;
     try {
       await api.post('/playback/progress', {
         profile_id: activeProfile.id,
-        title_id: title.id,
+        title_id: resolvedTitleId,
         episode_id: currentEpisode ? currentEpisode.id : null,
         current_seconds: Math.floor(currentSecs),
         duration_seconds: Math.floor(totalSecs),
@@ -575,19 +668,288 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
     } catch (e) {
       // Ignorar errores silenciosamente
     }
-  }, [activeProfile, title, currentEpisode]);
+  }, [activeProfile, resolvedTitleId, currentEpisode]);
 
-  // Inicialización de Reproducción con Consulta previa a PlaybackInfo (Streaming Local / HLS)
+  // URL resuelta para streams DRM (prioriza la prop drmUrl)
+  const resolvedDrmUrl = useMemo(() => {
+    return (
+      drmUrl ||
+      activeMedia?.drm_url ||
+      activeMedia?.drmUrl ||
+      title?.drm_url ||
+      title?.drmUrl ||
+      streamUrl ||
+      ''
+    );
+  }, [drmUrl, activeMedia?.drm_url, activeMedia?.drmUrl, title?.drm_url, title?.drmUrl, streamUrl]);
+
+  // Inicialización de Reproducción (Shaka Player para DRM o HLS.js / Direct Play para streams estándar)
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || (!streamUrl && !targetItemId)) return;
+    if (!video || (!streamUrl && !targetItemId && !(isDrmContent && resolvedDrmUrl))) return;
 
     let resumeSeconds = initialTime || 0;
     let isCancelled = false;
 
     setIsLoading(true);
+    setIsDrmLoading(false);
+    setLoadingMessage('');
+    setPlaybackError(null);
 
     cleanupMediaInstance();
+
+    // Inicializador de Shaka Player para contenido protegido con DRM (Widevine en Chrome/Firefox, FairPlay en Safari)
+    const startDrmPlayback = async (drmSourceUrl) => {
+      if (isCancelled || !videoRef.current) return;
+
+      if (!drmSourceUrl) {
+        setIsLoading(false);
+        setIsDrmLoading(false);
+        setLoadingMessage('');
+        setPlaybackError('No se proporcionó una URL de stream DRM válida (drmUrl).');
+        return;
+      }
+
+      cleanupMediaInstance();
+      setPlaybackMode('drm');
+      setSourceType(propSourceType || 'DRM-HLS');
+      setPlaybackError(null);
+      setIsLoading(true);
+      setIsDrmLoading(true);
+      setLoadingMessage('Cargando licencia DRM...');
+
+      try {
+        // Instalar polyfills requeridos por Shaka Player para EME/MSE
+        shaka.polyfill.installAll();
+
+        if (!shaka.Player.isBrowserSupported()) {
+          throw {
+            category: shaka.util.Error.Category.DRM,
+            code: 6001,
+            message: 'Este navegador no soporta la reproducción protegida DRM (Shaka Player / EME).',
+          };
+        }
+
+        const player = new shaka.Player();
+        shakaRef.current = player;
+
+        const handleShakaErrorEvent = (event) => {
+          if (isCancelled) return;
+          const shakaErr = event?.detail || event;
+          console.error('[VideoPlayer][Shaka DRM] Error en sesión DRM:', shakaErr);
+          setIsLoading(false);
+          setIsDrmLoading(false);
+          setLoadingMessage('');
+          setPlaybackError(formatShakaError(shakaErr));
+        };
+
+        const handleShakaBuffering = (event) => {
+          if (isCancelled) return;
+          setIsLoading(Boolean(event?.buffering));
+        };
+
+        const handleShakaAdaptation = () => {
+          if (isCancelled || !shakaRef.current) return;
+          const activeTrack = shakaRef.current.getVariantTracks().find((t) => t.active);
+          if (activeTrack?.height) {
+            const h = activeTrack.height;
+            let label = `${h}p`;
+            if (h >= 2160) label = '4K';
+            else if (h >= 1080) label = '1080p';
+            else if (h >= 720) label = '720p';
+            else if (h >= 480) label = '480p';
+            setActiveResolution(label);
+          }
+        };
+
+        player.addEventListener('error', handleShakaErrorEvent);
+        player.addEventListener('buffering', handleShakaBuffering);
+        player.addEventListener('adaptation', handleShakaAdaptation);
+
+        await player.attach(video);
+        if (isCancelled) {
+          cleanupShaka();
+          return;
+        }
+
+        // Detectar sistema DRM nativo del navegador: FairPlay en Safari, Widevine en Chrome/Firefox/Edge
+        let support = null;
+        try {
+          support = await shaka.Player.probeSupport();
+        } catch (probeErr) {
+          console.debug('[VideoPlayer][Shaka DRM] probeSupport omitido:', probeErr);
+        }
+
+        const isSafari =
+          /^((?!chrome|android).)*safari/i.test(navigator.userAgent) ||
+          Boolean(support?.drm?.['com.apple.fps'] || support?.drm?.['com.apple.fps.1_0']);
+
+        const defaultAdvancedDrm = {
+          'com.widevine.alpha': {
+            videoRobustness: ['SW_SECURE_CRYPTO'],
+            audioRobustness: ['SW_SECURE_CRYPTO'],
+          },
+          'com.apple.fps': {
+            videoRobustness: [],
+            audioRobustness: [],
+          },
+          'com.microsoft.playready': {
+            videoRobustness: ['SW_SECURE_CRYPTO'],
+            audioRobustness: ['SW_SECURE_CRYPTO'],
+          },
+        };
+
+        const shakaDrmConfiguration = {
+          retryParameters: {
+            maxAttempts: 4,
+            baseDelay: 1000,
+            backoffFactor: 2,
+            fuzzFactor: 0.5,
+          },
+          defaultVideoRobustnessForWidevine: 'SW_SECURE_CRYPTO',
+          defaultAudioRobustnessForWidevine: 'SW_SECURE_CRYPTO',
+          preferredKeySystems: isSafari
+            ? ['com.apple.fps', 'com.apple.fps.1_0', 'com.widevine.alpha']
+            : ['com.widevine.alpha', 'com.microsoft.playready', 'com.apple.fps'],
+          advanced: {
+            ...defaultAdvancedDrm,
+            ...(drmConfig?.advanced || {}),
+          },
+        };
+
+        // Incorporar servidores de licencia o clearKeys opcionales si el padre los provee
+        if (drmConfig?.servers && Object.keys(drmConfig.servers).length > 0) {
+          shakaDrmConfiguration.servers = drmConfig.servers;
+        }
+        if (drmConfig?.clearKeys && Object.keys(drmConfig.clearKeys).length > 0) {
+          shakaDrmConfiguration.clearKeys = drmConfig.clearKeys;
+        }
+
+        player.configure({
+          drm: shakaDrmConfiguration,
+          abr: {
+            enabled: true,
+          },
+          streaming: {
+            bufferingGoal: 30,
+            rebufferingGoal: 2,
+            retryParameters: {
+              maxAttempts: 4,
+              baseDelay: 1000,
+              backoffFactor: 2,
+            },
+          },
+        });
+
+        // Filtro opcional de red para credenciales o cabeceras de autorización en peticiones de licencia
+        const networkingEngine = player.getNetworkingEngine();
+        if (networkingEngine && (drmConfig?.headers || drmConfig?.withCredentials)) {
+          networkingEngine.registerRequestFilter((type, request) => {
+            if (drmConfig.withCredentials) {
+              request.allowCrossSiteCredentials = true;
+            }
+            if (drmConfig.headers) {
+              const isLicense = type === shaka.net.NetworkingEngine.RequestType.LICENSE;
+              if (isLicense || drmConfig.applyHeadersToAllRequests) {
+                Object.entries(drmConfig.headers).forEach(([headerName, headerValue]) => {
+                  request.headers[headerName] = headerValue;
+                });
+              }
+            }
+          });
+        }
+
+        // Cargar el stream protegido (ej. HLS protegido .m3u8 o DASH .mpd) y adquirir licencia DRM
+        await player.load(drmSourceUrl, resumeSeconds > 0 ? resumeSeconds : null);
+
+        if (isCancelled) {
+          cleanupShaka();
+          return;
+        }
+
+        // Poblar niveles de calidad desde Shaka Player
+        const variants = player.getVariantTracks() || [];
+        if (variants.length > 0) {
+          const uniqueByHeight = new Map();
+          variants.forEach((v) => {
+            const key = v.height || v.bandwidth || v.id;
+            const existing = uniqueByHeight.get(key);
+            if (!existing || (v.bandwidth || 0) > (existing.bandwidth || 0)) {
+              uniqueByHeight.set(key, v);
+            }
+          });
+
+          const lvls = Array.from(uniqueByHeight.values())
+            .sort((a, b) => (b.height || 0) - (a.height || 0))
+            .map((v) => {
+              const h = v.height || 0;
+              let label = h > 0 ? `${h}p` : `${Math.round((v.bandwidth || 0) / 1000)}k`;
+              if (h >= 2160) label = '4K (2160p)';
+              else if (h >= 1440) label = '2K (1440p)';
+              else if (h >= 1080) label = '1080p';
+              else if (h >= 720) label = '720p';
+              else if (h >= 480) label = '480p';
+              return { id: v.id, height: h, bitrate: v.bandwidth, label };
+            });
+
+          setQualityLevels(lvls);
+          setSelectedQuality(-1);
+
+          const activeVariant = variants.find((v) => v.active) || Array.from(uniqueByHeight.values())[0];
+          if (activeVariant?.height) {
+            setActiveResolution(activeVariant.height >= 2160 ? '4K' : `${activeVariant.height}p`);
+          }
+        }
+
+        // Poblar pistas de audio desde Shaka Player
+        const shakaAudios = typeof player.getAudioTracks === 'function' ? player.getAudioTracks() : [];
+        if (shakaAudios.length > 0) {
+          setAudioTracks(
+            shakaAudios.map((t, idx) => ({
+              id: t.id ?? idx,
+              name: t.label || (t.language ? `${t.language.toUpperCase()}${t.channelsCount ? ` (${t.channelsCount}ch)` : ''}` : `Pista ${idx + 1}`),
+              lang: t.language || 'es',
+            }))
+          );
+          const activeAudio = shakaAudios.find((t) => t.active);
+          if (activeAudio) {
+            setCurrentAudioTrack(activeAudio.id);
+          }
+        }
+
+        // Poblar subtítulos desde Shaka Player
+        const shakaTexts = typeof player.getTextTracks === 'function' ? player.getTextTracks() : [];
+        if (shakaTexts.length > 0) {
+          setSubtitleTracks(
+            shakaTexts.map((s, idx) => ({
+              id: s.id ?? idx,
+              name: s.label || (s.language ? s.language.toUpperCase() : `Subtítulo ${idx + 1}`),
+            }))
+          );
+          const activeText = shakaTexts.find((s) => s.active);
+          setCurrentSubtitleTrack(activeText ? activeText.id : -1);
+        }
+
+        setIsDrmLoading(false);
+        setLoadingMessage('');
+        setIsLoading(false);
+
+        video.playbackRate = playbackSpeed;
+        video.play().then(() => {
+          if (!isCancelled) setIsPlaying(true);
+        }).catch((playErr) => {
+          console.warn('[VideoPlayer][Shaka DRM] Autoplay esperando interacción del usuario:', playErr?.name);
+        });
+      } catch (err) {
+        if (isCancelled) return;
+        console.error('[VideoPlayer][Shaka DRM] Error cargando stream DRM o licencia:', err);
+        cleanupShaka();
+        setIsDrmLoading(false);
+        setLoadingMessage('');
+        setIsLoading(false);
+        setPlaybackError(formatShakaError(err));
+      }
+    };
 
     // Inicializador de HLS.js con loader autenticado e inyección de token en cada fragmento .ts
     const startHlsPlayback = (hlsSourceUrl) => {
@@ -815,15 +1177,15 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
 
     // handleCancelDownload está disponible a nivel de componente
 
-    const initPlayerSession = async () => {
+    const initializeStream = async () => {
       // 1. Reanudar progreso previo
-      const isNumericTitleId = title?.id && !String(title.id).startsWith('ott_') && !isNaN(Number(title.id));
+      const isNumericTitleId = resolvedTitleId && !String(resolvedTitleId).startsWith('ott_') && !isNaN(Number(resolvedTitleId));
       if (resumeSeconds <= 0 && activeProfile && isNumericTitleId) {
         try {
           const res = await api.get('/playback/progress', {
             params: {
               profile_id: activeProfile.id,
-              title_id: title.id,
+              title_id: resolvedTitleId,
               episode_id: currentEpisode ? currentEpisode.id : null,
             },
           });
@@ -834,6 +1196,12 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
       }
 
       if (isCancelled || !videoRef.current) return;
+
+      // 1.5 Rama DRM: si el contenido está marcado con protección DRM (prop isDRM o sourceType), usar Shaka Player
+      if (isDrmContent) {
+        await startDrmPlayback(resolvedDrmUrl);
+        return;
+      }
 
       // 0. Resolución Dinámica OTT para proveedores externos o enlaces autorizados
       const activeMedia = currentEpisode || title;
@@ -1521,7 +1889,7 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
       }
     };
 
-    initPlayerSession();
+    initializeStream();
 
     // Sincronizar periódicamente cada 6 segundos
     syncIntervalRef.current = setInterval(() => {
@@ -1545,7 +1913,24 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
       }
       cleanupMediaInstance();
     };
-  }, [streamUrl, targetItemId, currentEpisode?.id, title?.id, initialTime, activeProfile, syncProgress, playbackSpeed, serverHost, apiKey]);
+  }, [
+    streamUrl,
+    targetItemId,
+    currentEpisode?.id,
+    resolvedTitleId,
+    initialTime,
+    activeProfile,
+    syncProgress,
+    playbackSpeed,
+    serverHost,
+    apiKey,
+    isDrmContent,
+    resolvedDrmUrl,
+    propSourceType,
+    drmConfig,
+    cleanupMediaInstance,
+    cleanupShaka,
+  ]);
 
   // Actualización de tiempo y barra de progreso
   const handleTimeUpdate = () => {
@@ -1638,10 +2023,26 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
     return () => window.removeEventListener('mouseup', handleGlobalMouseUp);
   }, [isDragging]);
 
-  // Cambio de Calidad (Punto 4)
+  // Cambio de Calidad (Punto 4 - compatible con HLS.js y Shaka Player DRM)
   const handleQualityChange = (levelId) => {
     setSelectedQuality(levelId);
-    if (hlsRef.current) {
+    if (shakaRef.current) {
+      if (levelId === -1) {
+        shakaRef.current.configure({ abr: { enabled: true } });
+        const activeTrack = shakaRef.current.getVariantTracks().find((t) => t.active);
+        if (activeTrack?.height) {
+          setActiveResolution(activeTrack.height >= 2160 ? '4K' : `${activeTrack.height}p`);
+        }
+      } else {
+        shakaRef.current.configure({ abr: { enabled: false } });
+        const targetTrack = shakaRef.current.getVariantTracks().find((t) => t.id === levelId);
+        if (targetTrack) {
+          shakaRef.current.selectVariantTrack(targetTrack, true);
+          const matchedLevel = qualityLevels.find((q) => q.id === levelId);
+          if (matchedLevel) setActiveResolution(matchedLevel.label);
+        }
+      }
+    } else if (hlsRef.current) {
       hlsRef.current.currentLevel = levelId;
       if (levelId === -1) {
         const curr = hlsRef.current.currentLevel;
@@ -1693,19 +2094,34 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
     setShowSpeedMenu(false);
   };
 
-  // Cambio de Audio
+  // Cambio de Audio (HLS.js y Shaka Player DRM)
   const handleAudioTrackChange = (trackId) => {
     setCurrentAudioTrack(trackId);
-    if (hlsRef.current && hlsRef.current.audioTracks?.length > 0) {
+    if (shakaRef.current && typeof shakaRef.current.getAudioTracks === 'function') {
+      const targetAudio = shakaRef.current.getAudioTracks().find((t) => t.id === trackId);
+      if (targetAudio && typeof shakaRef.current.selectAudioTrack === 'function') {
+        shakaRef.current.selectAudioTrack(targetAudio);
+      }
+    } else if (hlsRef.current && hlsRef.current.audioTracks?.length > 0) {
       hlsRef.current.audioTrack = trackId;
     }
     setShowAudioMenu(false);
   };
 
-  // Cambio de Subtítulo
+  // Cambio de Subtítulo (HLS.js y Shaka Player DRM)
   const handleSubtitleTrackChange = (subId) => {
     setCurrentSubtitleTrack(subId);
-    if (hlsRef.current && hlsRef.current.subtitleTracks?.length > 0) {
+    if (shakaRef.current && typeof shakaRef.current.getTextTracks === 'function') {
+      if (subId === -1) {
+        shakaRef.current.setTextTrackVisibility(false);
+      } else {
+        const targetSub = shakaRef.current.getTextTracks().find((s) => s.id === subId);
+        if (targetSub) {
+          shakaRef.current.setTextTrackVisibility(true);
+          shakaRef.current.selectTextTrack(targetSub);
+        }
+      }
+    } else if (hlsRef.current && hlsRef.current.subtitleTracks?.length > 0) {
       hlsRef.current.subtitleTrack = subId;
     }
     setShowAudioMenu(false);
@@ -1741,13 +2157,8 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
       clearInterval(syncIntervalRef.current);
       syncIntervalRef.current = null;
     }
-    if (hlsRef.current) {
-      try {
-        hlsRef.current.stopLoad();
-        hlsRef.current.destroy();
-      } catch (err) {}
-      hlsRef.current = null;
-    }
+    cleanupHls();
+    cleanupShaka();
     if (videoRef.current) {
       try {
         if (duration && videoRef.current.currentTime > 0) {
@@ -1765,7 +2176,7 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
     } else if (typeof window !== 'undefined' && window.history) {
       window.history.back();
     }
-  }, [duration, onBack, onClose, syncProgress]);
+  }, [duration, onBack, onClose, syncProgress, cleanupHls, cleanupShaka]);
 
   // Atajos de teclado
   useEffect(() => {
@@ -1822,6 +2233,11 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
         }}
         onCanPlay={() => setIsLoading(false)}
         onError={() => {
+          // En modo DRM, Shaka Player gestiona los errores de EME/licencia/red mediante su propio evento 'error'
+          if (playbackMode === 'drm' || shakaRef.current) {
+            return;
+          }
+
           const err = videoRef.current?.error;
           const errCode = err?.code;
           console.warn('[VideoPlayer] Video element error caught, code:', errCode);
@@ -1856,7 +2272,7 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
       />
 
       {/* Botón Central de Reproducción si el navegador pausó o espera interacción */}
-      {!isPlaying && !isLoading && !playbackError && sourceType !== 'OTT-EXTERNAL' && (
+      {!isPlaying && !isLoading && !isDrmLoading && !playbackError && sourceType !== 'OTT-EXTERNAL' && (
         <button
           onClick={togglePlay}
           className="absolute inset-0 flex items-center justify-center bg-black/20 hover:bg-black/35 transition-colors z-20 cursor-pointer group"
@@ -1869,10 +2285,18 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
         </button>
       )}
 
-      {/* Indicador de Carga */}
-      {isLoading && !playbackError && (
-        <div className="absolute inset-0 flex items-center justify-center bg-black/50 pointer-events-none z-30">
+      {/* Indicador de Carga (estándar y estado de licencia DRM) */}
+      {(isLoading || isDrmLoading) && !playbackError && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 bg-black/60 backdrop-blur-[2px] pointer-events-none z-30">
           <div className="w-16 h-16 border-4 border-[#E50914] border-t-transparent rounded-full animate-spin"></div>
+          {(isDrmLoading || loadingMessage) && (
+            <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-zinc-950/90 border border-zinc-800 shadow-2xl">
+              <ShieldCheck className="w-4 h-4 text-[#E50914] animate-pulse" />
+              <span className="text-sm font-medium text-zinc-100 tracking-wide">
+                {loadingMessage || 'Cargando licencia DRM...'}
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -2337,7 +2761,7 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
               >
                 <Settings className="w-4 h-4 md:w-5 md:h-5" />
                 <span className="hidden sm:inline">
-                  {playbackMode === 'hls'
+                  {(playbackMode === 'hls' || playbackMode === 'drm')
                     ? (selectedQuality === -1 ? (activeResolution ? `Auto (${activeResolution})` : 'Auto') : (qualityLevels.find(q => q.id === selectedQuality)?.label || 'Auto'))
                     : (activeResolution || 'HD')}
                 </span>
@@ -2349,7 +2773,7 @@ const VideoPlayer = ({ title: initialTitle, episode: initialEpisode, initialTime
                     Calidad de Video
                   </div>
 
-                  {playbackMode === 'hls' ? (
+                  {(playbackMode === 'hls' || playbackMode === 'drm') ? (
                     <>
                       <button
                         onClick={() => handleQualityChange(-1)}
