@@ -24,6 +24,7 @@ import {
   KeyRound,
   User,
   Link2,
+  Save,
 } from 'lucide-react';
 import FolderPickerModal from './FolderPickerModal';
 import OttPlayerModal from './OttPlayerModal';
@@ -214,6 +215,8 @@ export default function OttRemoteCatalogExplorer({
   const [accessModalError, setAccessModalError] = useState(null);
   const [showAccessPassword, setShowAccessPassword] = useState(true);
   const [copiedField, setCopiedField] = useState(null);
+  const [savingAccessJson, setSavingAccessJson] = useState(false);
+  const [accessJsonSavedPath, setAccessJsonSavedPath] = useState(null);
 
   const handleCloseAccessModal = useCallback(() => {
     setAccessModalItem(null);
@@ -221,6 +224,8 @@ export default function OttRemoteCatalogExplorer({
     setAccessModalLoading(false);
     setAccessModalError(null);
     setCopiedField(null);
+    setSavingAccessJson(false);
+    setAccessJsonSavedPath(null);
   }, []);
 
   useEffect(() => {
@@ -279,6 +284,8 @@ export default function OttRemoteCatalogExplorer({
     setAccessModalLoading(true);
     setShowAccessPassword(true);
     setCopiedField(null);
+    setSavingAccessJson(false);
+    setAccessJsonSavedPath(null);
 
     try {
       const res = await api.post('/admin/ott-providers/extract-access', {
@@ -314,6 +321,62 @@ export default function OttRemoteCatalogExplorer({
       setAccessModalLoading(false);
     }
   }, [resolveTargetProvider]);
+
+  const handleSaveAccessJson = useCallback(async () => {
+    if (!accessModalItem || savingAccessJson) return;
+    const targetUrl = accessModalData?.url || accessModalItem.web_url || '';
+    if (!targetUrl) {
+      setAccessModalError('No hay una URL disponible para guardar en datos.json.');
+      return;
+    }
+
+    setSavingAccessJson(true);
+    setAccessModalError(null);
+    setAccessJsonSavedPath(null);
+
+    try {
+      const assignedProvider =
+        accessModalData?.provider || accessModalItem.assignedProvider || accessModalItem.provider || 'netflix';
+      const platformName =
+        accessModalData?.platform_name || assignedProvider;
+
+      const res = await api.post('/admin/ott-providers/save-access-json', {
+        url: targetUrl,
+        username: accessModalData?.account?.username || '',
+        email: accessModalData?.account?.username || '',
+        password: accessModalData?.account?.password || '',
+        provider: assignedProvider,
+        platform: platformName,
+        platform_name: platformName,
+        title: accessModalData?.title || accessModalItem.title || '',
+        media_type: accessModalData?.media_type || accessModalItem.media_type || accessModalItem.type || 'movie',
+      });
+
+      if (res?.data?.success) {
+        const savedPath = res.data.path || '/home/server01/MediaImporter/datos.json';
+        setAccessJsonSavedPath(savedPath);
+        if (showToast) {
+          showToast('success', `Datos guardados en ${savedPath}`, 'datos.json generado');
+        }
+      } else {
+        const msg = res?.data?.message || 'No se pudo guardar datos.json.';
+        setAccessModalError(msg);
+        if (showToast) {
+          showToast('error', msg, 'Error al guardar JSON');
+        }
+      }
+    } catch (err) {
+      const msg =
+        err?.response?.data?.message ||
+        'No se pudo guardar datos.json en /home/server01/MediaImporter.';
+      setAccessModalError(msg);
+      if (showToast) {
+        showToast('error', msg, 'Error al guardar JSON');
+      }
+    } finally {
+      setSavingAccessJson(false);
+    }
+  }, [accessModalItem, accessModalData, savingAccessJson, showToast]);
 
   const handleOpenPlayer = useCallback((item) => {
     if (!item) {
@@ -1051,6 +1114,16 @@ export default function OttRemoteCatalogExplorer({
                     </div>
                   )}
 
+                  {accessJsonSavedPath && (
+                    <div className="flex items-start gap-2 p-2.5 rounded-xl bg-emerald-950/60 border border-emerald-500/30 text-emerald-300 text-xs">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                      <div className="min-w-0">
+                        <p className="font-semibold">Guardado correctamente en MediaImporter</p>
+                        <p className="text-[11px] font-mono text-emerald-200/90 break-all">{accessJsonSavedPath}</p>
+                      </div>
+                    </div>
+                  )}
+
                   {/* 1. URL extraída de la serie / película */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
@@ -1222,24 +1295,35 @@ export default function OttRemoteCatalogExplorer({
               >
                 Cerrar
               </button>
-              <a
-                href={accessModalData?.url || accessModalItem.web_url || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => {
-                  if (accessModalLoading || !(accessModalData?.url || accessModalItem.web_url)) {
-                    e.preventDefault();
-                  }
-                }}
+              <button
+                type="button"
+                onClick={handleSaveAccessJson}
+                disabled={accessModalLoading || savingAccessJson || !(accessModalData?.url || accessModalItem.web_url)}
                 className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold text-white shadow-md transition-all ${
-                  accessModalLoading || !(accessModalData?.url || accessModalItem.web_url)
+                  accessModalLoading || savingAccessJson || !(accessModalData?.url || accessModalItem.web_url)
                     ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
-                    : 'bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 active:scale-95 cursor-pointer'
+                    : accessJsonSavedPath
+                      ? 'bg-emerald-600 hover:bg-emerald-500 active:scale-95 cursor-pointer'
+                      : 'bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 active:scale-95 cursor-pointer'
                 }`}
               >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>Ir al enlace</span>
-              </a>
+                {savingAccessJson ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Guardando...</span>
+                  </>
+                ) : accessJsonSavedPath ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Guardado en datos.json</span>
+                  </>
+                ) : (
+                  <>
+                    <Save className="w-3.5 h-3.5" />
+                    <span>Guardar datos.json</span>
+                  </>
+                )}
+              </button>
             </div>
           </div>
         </div>

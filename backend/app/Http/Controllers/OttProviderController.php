@@ -522,39 +522,8 @@ class OttProviderController extends Controller
             $finalAppUrl = trim((string) ($links['app_url'] ?? $finalUrl));
             $accountInfo = OttSyncService::getPlatformAccessCredentials($rawProvider);
 
-            $targetDir = rtrim((string) env('MEDIA_IMPORTER_DIR', '/home/server01/MediaImporter'), '/');
-            $jsonData = [
-                'url'      => $finalUrl,
-                'email'    => $accountInfo['username'] ?? '',
-                'password' => $accountInfo['password'] ?? '',
-                'provider' => $accountInfo['provider'] ?? $normProvider,
-                'title'    => $title,
-            ];
-
-            $datosSaved = false;
-            $datosPath = $targetDir . '/datos.json';
-            try {
-                if (!File::isDirectory($targetDir)) {
-                    @mkdir($targetDir, 0777, true);
-                }
-
-                if (File::isDirectory($targetDir) && is_writable($targetDir)) {
-                    File::put(
-                        $datosPath,
-                        json_encode($jsonData, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)
-                    );
-                    $datosSaved = true;
-                } else {
-                    Log::warning("Directorio MediaImporter no existe o no tiene permisos de escritura dentro del contenedor: {$targetDir}");
-                }
-            } catch (\Throwable $ioEx) {
-                Log::warning("No se pudo escribir {$datosPath}: " . $ioEx->getMessage());
-            }
-
             return response()->json([
                 'success'        => true,
-                'datos_saved'    => $datosSaved,
-                'datos_path'     => $datosPath,
                 'title'          => $title,
                 'media_type'     => $mediaType,
                 'provider'       => $accountInfo['provider'],
@@ -578,6 +547,115 @@ class OttProviderController extends Controller
             return response()->json([
                 'success' => false,
                 'message' => 'No se pudo extraer la información de acceso OTT: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * POST /api/admin/ott-providers/save-access-json
+     * Guarda la URL, credenciales (usuario y contraseña) y plataforma en
+     * /home/server01/MediaImporter/datos.json (solo administradores).
+     */
+    public function saveAccessJson(Request $request): JsonResponse
+    {
+        $request->validate([
+            'url'           => 'required|string|max:2000',
+            'username'      => 'nullable|string|max:255',
+            'email'         => 'nullable|string|max:255',
+            'password'      => 'nullable|string|max:500',
+            'provider'      => 'nullable|string|max:100',
+            'platform'      => 'nullable|string|max:100',
+            'platform_name' => 'nullable|string|max:150',
+            'title'         => 'nullable|string|max:255',
+            'media_type'    => 'nullable|string|max:30',
+        ]);
+
+        try {
+            $rawUrl = trim((string) $request->input('url'));
+            $finalUrl = OttSyncService::cleanExtractedUrl($rawUrl);
+            if ($finalUrl === '') {
+                $finalUrl = $rawUrl;
+            }
+
+            $rawProvider = trim((string) ($request->input('provider') ?: $request->input('platform') ?: 'netflix'));
+            $normProvider = OttSyncService::normalizePlatformKey($rawProvider) ?: strtolower($rawProvider);
+            $accountInfo = OttSyncService::getPlatformAccessCredentials($rawProvider);
+
+            $username = trim((string) (
+                $request->filled('username')
+                    ? $request->input('username')
+                    : ($request->filled('email') ? $request->input('email') : ($accountInfo['username'] ?? ''))
+            ));
+            $password = (string) (
+                $request->filled('password')
+                    ? $request->input('password')
+                    : ($accountInfo['password'] ?? '')
+            );
+
+            $providerKey = $accountInfo['provider'] ?: $normProvider;
+            $platformName = trim((string) ($request->input('platform_name') ?: $accountInfo['platform_name'] ?: $providerKey));
+            $title = trim((string) $request->input('title', ''));
+            $mediaType = OttSyncService::normalizeMediaType($request->input('media_type'), $title);
+
+            $targetDir = rtrim((string) env('MEDIA_IMPORTER_DIR', '/home/server01/MediaImporter'), '/');
+            $datosPath = $targetDir . '/datos.json';
+
+            $jsonData = [
+                'url'        => $finalUrl,
+                'email'      => $username,
+                'username'   => $username,
+                'password'   => $password,
+                'provider'   => $providerKey,
+                'platform'   => $platformName,
+                'title'      => $title,
+                'media_type' => $mediaType,
+                'updated_at' => now()->toIso8601String(),
+            ];
+
+            if (!File::isDirectory($targetDir)) {
+                @mkdir($targetDir, 0777, true);
+            }
+
+            if (!File::isDirectory($targetDir)) {
+                Log::error("Directorio MediaImporter no existe y no se pudo crear: {$targetDir}");
+                return response()->json([
+                    'success' => false,
+                    'message' => "El directorio destino no existe o no es accesible dentro del servidor: {$targetDir}",
+                    'path'    => $datosPath,
+                ], 500);
+            }
+
+            $encoded = json_encode($jsonData, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if ($encoded === false) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'No se pudo serializar la información en formato JSON.',
+                ], 500);
+            }
+
+            $written = @file_put_contents($datosPath, $encoded . PHP_EOL, LOCK_EX);
+            if ($written === false) {
+                Log::error("Sin permisos de escritura para guardar {$datosPath}");
+                return response()->json([
+                    'success' => false,
+                    'message' => "Sin permisos de escritura para guardar en {$datosPath}. Verifica los permisos de la carpeta {$targetDir}.",
+                    'path'    => $datosPath,
+                ], 500);
+            }
+
+            @chmod($datosPath, 0666);
+
+            return response()->json([
+                'success' => true,
+                'message' => "Archivo datos.json guardado correctamente en {$datosPath}",
+                'path'    => $datosPath,
+                'data'    => $jsonData,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('Error guardando datos.json en MediaImporter: ' . $e->getMessage());
+            return response()->json([
+                'success' => false,
+                'message' => 'No se pudo guardar datos.json: ' . $e->getMessage(),
             ], 500);
         }
     }

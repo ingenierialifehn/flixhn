@@ -30,6 +30,8 @@ $RemoteCommands = @(
     "docker exec -u root flixhn_frontend sh -c 'cp /app/node_modules/mpegts.js/dist/mpegts.js /app/public/mpegts.js 2>/dev/null || true && chown -R node:node /app/node_modules'",
 
     # 2. Tareas de Backend (Laravel)
+    "mkdir -p /home/server01/MediaImporter && chmod 777 /home/server01/MediaImporter 2>/dev/null || true",
+    "chmod 666 /home/server01/MediaImporter/datos.json 2>/dev/null || true",
     "docker exec -u root flixhn_backend chmod -R 777 storage bootstrap/cache",
     "docker exec -u root flixhn_backend chown -R www-data:www-data storage bootstrap/cache",
     "docker exec flixhn_backend php artisan storage:link 2>/dev/null || true",
