@@ -474,6 +474,7 @@ class OttProviderController extends Controller
     public function extractAccess(Request $request): JsonResponse
     {
         $request->validate([
+            'title_id'       => 'nullable|integer|min:1',
             'title'          => 'required|string|max:255',
             'original_title' => 'nullable|string|max:255',
             'provider'       => 'nullable|string|max:100',
@@ -482,6 +483,12 @@ class OttProviderController extends Controller
             'type'           => 'nullable|string|max:30',
             'web_url'        => 'nullable|string|max:2000',
             'app_url'        => 'nullable|string|max:2000',
+            'poster_url'     => 'nullable|string|max:2000',
+            'backdrop_url'   => 'nullable|string|max:2000',
+            'overview'       => 'nullable|string|max:5000',
+            'year'           => 'nullable',
+            'genre'          => 'nullable|string|max:100',
+            'ensure_title'   => 'nullable|boolean',
         ]);
 
         try {
@@ -522,14 +529,42 @@ class OttProviderController extends Controller
             $finalAppUrl = trim((string) ($links['app_url'] ?? $finalUrl));
             $accountInfo = OttSyncService::getPlatformAccessCredentials($rawProvider);
 
+            // Resolver o asegurar el title_id interno en la base de datos (tabla titles)
+            $titleModel = null;
+            if ($request->boolean('ensure_title')) {
+                $titleModel = app(\App\Services\DownloadService::class)->resolveOrCreateTitle([
+                    'title_id'       => $request->input('title_id'),
+                    'title'          => $title,
+                    'original_title' => $originalTitle ?: $title,
+                    'provider'       => $accountInfo['provider'] ?: $normProvider,
+                    'media_type'     => $mediaType,
+                    'poster_url'     => $request->input('poster_url'),
+                    'backdrop_url'   => $request->input('backdrop_url'),
+                    'overview'       => $request->input('overview'),
+                    'year'           => $request->input('year'),
+                    'genre'          => $request->input('genre'),
+                ], $title, $accountInfo['provider'] ?: $normProvider, $finalUrl);
+            } else {
+                if ($request->filled('title_id') && is_numeric($request->input('title_id'))) {
+                    $titleModel = Title::find((int) $request->input('title_id'));
+                }
+                if (!$titleModel) {
+                    $titleModel = Title::where('name', $title)
+                        ->orWhere('slug', Str::slug($title))
+                        ->first();
+                }
+            }
+
             return response()->json([
                 'success'        => true,
+                'title_id'       => $titleModel?->id,
                 'title'          => $title,
                 'media_type'     => $mediaType,
                 'provider'       => $accountInfo['provider'],
                 'platform_name'  => $accountInfo['platform_name'],
                 'platform_color' => $accountInfo['platform_color'],
                 'url'            => $finalUrl,
+                'download_url'   => $finalUrl,
                 'app_url'        => $finalAppUrl,
                 'is_direct_url'  => !OttSyncService::isGenericSearchUrl($finalUrl),
                 'account'        => [

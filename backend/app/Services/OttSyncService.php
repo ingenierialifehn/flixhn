@@ -2281,6 +2281,62 @@ class OttSyncService
             $isDownloading = true;
         }
 
+        // Cruzar también con la tabla download_jobs (motor FlixGrab / ProcessMediaDownload)
+        if (!$isDownloaded && class_exists(\App\Models\DownloadJob::class)) {
+            try {
+                $downloadJobQuery = \App\Models\DownloadJob::query();
+                $hasFilter = false;
+                if ($titleId) {
+                    $downloadJobQuery->where('title_id', $titleId);
+                    $hasFilter = true;
+                }
+                if (!empty($title)) {
+                    $hasFilter
+                        ? $downloadJobQuery->orWhere('title', 'LIKE', $title)
+                        : $downloadJobQuery->where('title', 'LIKE', $title);
+                    $hasFilter = true;
+                }
+                if (!empty($item['web_url'])) {
+                    $hasFilter
+                        ? $downloadJobQuery->orWhere('download_url', $item['web_url'])
+                        : $downloadJobQuery->where('download_url', $item['web_url']);
+                    $hasFilter = true;
+                }
+
+                $dlJob = $hasFilter ? $downloadJobQuery->latest('id')->first() : null;
+                if ($dlJob) {
+                    if (!$titleId && $dlJob->title_id) {
+                        $titleId = $dlJob->title_id;
+                    }
+                    $item['download_job_id'] = $dlJob->id;
+                    $item['download_status'] = $dlJob->status;
+                    $item['progress'] = (float) ($dlJob->progress ?? 0);
+
+                    if ($dlJob->status === \App\Models\DownloadJob::STATUS_READY) {
+                        $hasHls = !empty($dlJob->hls_path) && str_ends_with((string) $dlJob->hls_path, '.m3u8');
+                        $hasFile = !empty($dlJob->storage_path) && $checkDiskFile($dlJob->storage_path);
+                        if ($hasHls || $hasFile) {
+                            $isDownloaded = true;
+                            $resolvedPath = $dlJob->hls_path ?: $dlJob->storage_path;
+                            $item['localFilePath'] = $resolvedPath;
+                            $item['filePath'] = $resolvedPath;
+                            $item['file_path'] = $resolvedPath;
+                        }
+                    } elseif (in_array($dlJob->status, [
+                        \App\Models\DownloadJob::STATUS_DOWNLOADING,
+                        \App\Models\DownloadJob::STATUS_PROCESSING,
+                    ], true)) {
+                        $isDownloading = true;
+                        $isInQueue = true;
+                    } elseif ($dlJob->status === \App\Models\DownloadJob::STATUS_QUEUED) {
+                        $isInQueue = true;
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Ignorar si la tabla download_jobs aún no existe
+            }
+        }
+
         $item['is_already_downloaded'] = $isDownloaded;
         $item['is_downloading'] = $isDownloading;
         $item['is_in_queue'] = $isInQueue;
@@ -2288,8 +2344,10 @@ class OttSyncService
 
         if ($isDownloaded) {
             $item['status'] = 'En Catálogo';
-        } elseif ($isDownloading || $isInQueue) {
+        } elseif ($isDownloading) {
             $item['status'] = 'Descargando';
+        } elseif ($isInQueue) {
+            $item['status'] = 'En Cola';
         } else {
             $item['status'] = 'Available';
         }

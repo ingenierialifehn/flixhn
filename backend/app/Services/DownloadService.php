@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Jobs\DownloadJob as QueueDownloadJob;
+use App\Jobs\ProcessMediaDownload;
 use App\Models\DownloadJob;
 use App\Models\MediaItem;
 use App\Models\MediaSource;
@@ -81,15 +82,27 @@ class DownloadService
     }
 
     /**
-     * Registra y encola una nueva solicitud de descarga en FlixGrab.
+     * Registra y encola una nueva solicitud de descarga en FlixGrab / ProcessMediaDownload.
      */
     public function requestDownload(array $data, ?User $user = null): DownloadJob
     {
+        $explicitDownloadUrl = trim((string) ($data['download_url'] ?? ''));
         $contentId = (string) ($data['content_id'] ?? $data['media_id'] ?? '');
-        $titleName = trim($data['title'] ?? $data['name'] ?? '');
-        $sourceUrl = trim($data['source_url'] ?? $data['url'] ?? '');
+        $titleName = trim((string) ($data['title'] ?? $data['name'] ?? ''));
+        $sourceUrl = trim((string) ($data['download_url'] ?? $data['source_url'] ?? $data['url'] ?? ''));
+        $provider = strtolower(trim((string) ($data['provider'] ?? 'flixgrab'))) ?: 'flixgrab';
 
-        if (empty($sourceUrl) && !empty($contentId)) {
+        // 0. Resolver o crear el registro interno Title en BD para asegurar un title_id válido
+        $titleModel = $this->resolveOrCreateTitle($data, $titleName, $provider, $sourceUrl);
+        $resolvedTitleId = $titleModel?->id;
+
+        if ($titleName === '' && $titleModel) {
+            $titleName = (string) $titleModel->name;
+        }
+
+        if (empty($sourceUrl) && $titleModel && $titleModel->stream_url && !str_contains($titleModel->stream_url, 'archive.org') && !str_contains($titleModel->stream_url, 'youtube')) {
+            $sourceUrl = $titleModel->stream_url;
+        } elseif (empty($sourceUrl) && !empty($contentId)) {
             $t = Title::where('id', $contentId)->orWhere('slug', $contentId)->first();
             if ($t && $t->stream_url && !str_contains($t->stream_url, 'archive.org') && !str_contains($t->stream_url, 'youtube')) {
                 $sourceUrl = $t->stream_url;
@@ -97,19 +110,22 @@ class DownloadService
         }
 
         if (empty($sourceUrl)) {
-            $provSlug = trim($data['provider'] ?? 'flixgrab');
-            $sourceUrl = "https://www." . ($provSlug ?: 'flixgrab') . ".com/media/" . Str::slug($titleName ?: $contentId);
+            $sourceUrl = "https://www." . ($provider ?: 'flixgrab') . ".com/media/" . Str::slug($titleName ?: $contentId);
         }
 
-        $titleName = trim($data['title'] ?? $data['name'] ?? '');
         if (empty($titleName)) {
             $titleName = $this->inferTitleFromUrl($sourceUrl);
+            if (!$titleModel) {
+                $titleModel = $this->resolveOrCreateTitle($data, $titleName, $provider, $sourceUrl);
+                $resolvedTitleId = $titleModel?->id;
+            }
         }
 
-        $contentId = (string) ($data['content_id'] ?? $data['media_id'] ?? Str::slug($titleName));
-        $provider = trim($data['provider'] ?? 'flixgrab');
+        $contentId = (string) ($data['content_id'] ?? $data['media_id'] ?? ($resolvedTitleId ?: Str::slug($titleName)));
         $priority = (int) ($data['priority'] ?? 5);
         $quality = (string) ($data['quality'] ?? '1080p');
+        $normalizedType = $this->normalizeTitleType($data['type'] ?? $data['media_type'] ?? $titleModel?->type, $titleName);
+        $isOttPipelineRequest = $explicitDownloadUrl !== '' && $resolvedTitleId !== null;
 
         // 1. Verificación de espacio en disco
         $disk = $this->checkDiskSpace();
@@ -118,25 +134,57 @@ class DownloadService
         }
 
         // 2. Control de duplicados estricto
-        $existingJob = DownloadJob::where('content_id', $contentId)
-            ->orWhere('source_url', $sourceUrl)
-            ->latest()
+        $existingJob = DownloadJob::query()
+            ->where(function ($q) use ($contentId, $sourceUrl, $resolvedTitleId) {
+                if ($resolvedTitleId) {
+                    $q->orWhere(function ($sub) use ($resolvedTitleId, $sourceUrl) {
+                        $sub->where('title_id', $resolvedTitleId)
+                            ->where(function ($u) use ($sourceUrl) {
+                                $u->where('download_url', $sourceUrl)
+                                  ->orWhere('source_url', $sourceUrl);
+                            });
+                    });
+                }
+                if ($contentId !== '') {
+                    $q->orWhere('content_id', $contentId);
+                }
+                if ($sourceUrl !== '') {
+                    $q->orWhere('source_url', $sourceUrl)
+                      ->orWhere('download_url', $sourceUrl);
+                }
+            })
+            ->latest('id')
             ->first();
 
         $realResolver = app(\App\Services\RealMediaSourceResolver::class);
         if ($existingJob) {
-            $realResolver->purgeIfWrongFile($existingJob->storage_path, $existingJob->title ?: $titleName, $existingJob);
-            $existingJob->refresh();
+            if (!$isOttPipelineRequest) {
+                $realResolver->purgeIfWrongFile($existingJob->storage_path, $existingJob->title ?: $titleName, $existingJob);
+                $existingJob->refresh();
+            }
 
-            if ($existingJob->status === 'READY' && File::exists($existingJob->storage_path) && @File::size($existingJob->storage_path) > 2 * 1024 * 1024) {
-                return $existingJob; // Contenido real ya descargado y listo
+            if ($resolvedTitleId && !$existingJob->title_id) {
+                $existingJob->update([
+                    'title_id' => $resolvedTitleId,
+                    'download_url' => $existingJob->download_url ?: $sourceUrl,
+                ]);
+            }
+
+            if ($existingJob->status === DownloadJob::STATUS_READY) {
+                $hasHlsReady = !empty($existingJob->hls_path) && str_ends_with($existingJob->hls_path, '.m3u8');
+                $hasMp4Ready = !empty($existingJob->storage_path) && File::exists($existingJob->storage_path) && @File::size($existingJob->storage_path) > 2 * 1024 * 1024;
+                if ($hasHlsReady || $hasMp4Ready) {
+                    return $existingJob; // Contenido real ya descargado y listo
+                }
             }
             if ($existingJob->isActive()) {
                 $this->lastDaemonNotified = false;
-                if ($existingJob->status === 'QUEUED') {
-                    $this->lastDaemonNotified = $this->notifyDaemonNewJob($existingJob);
+                if (!$isOttPipelineRequest) {
+                    if ($existingJob->status === DownloadJob::STATUS_QUEUED) {
+                        $this->lastDaemonNotified = $this->notifyDaemonNewJob($existingJob);
+                    }
+                    $realResolver->ensureBackgroundDownloadRunning($existingJob);
                 }
-                $realResolver->ensureBackgroundDownloadRunning($existingJob);
                 return $existingJob->fresh();
             }
         }
@@ -161,40 +209,156 @@ class DownloadService
         $downloadJob = DownloadJob::create([
             'job_id' => $jobIdStr,
             'content_id' => $contentId,
+            'title_id' => $resolvedTitleId,
             'user_id' => $user?->id,
             'title' => $titleName,
             'provider' => $provider,
             'source_url' => $sourceUrl,
+            'download_url' => $sourceUrl,
             'storage_path' => $outputFile,
             'hls_path' => $hlsFolder,
             'hls_playlist_url' => $hlsPlaylistUrl,
-            'status' => 'QUEUED',
+            'status' => DownloadJob::STATUS_QUEUED,
             'priority' => $priority,
             'quality' => $quality,
             'metadata' => [
-                'poster_url' => $data['poster_url'] ?? null,
-                'overview' => $data['overview'] ?? null,
-                'year' => $data['year'] ?? null,
-                'genre' => $data['genre'] ?? null,
-                'type' => $data['type'] ?? null,
+                'poster_url' => $data['poster_url'] ?? $titleModel?->poster_url ?? null,
+                'backdrop_url' => $data['backdrop_url'] ?? $titleModel?->backdrop_url ?? null,
+                'overview' => $data['overview'] ?? $titleModel?->description ?? null,
+                'year' => $data['year'] ?? $titleModel?->release_year ?? null,
+                'genre' => $data['genre'] ?? $titleModel?->genre ?? null,
+                'type' => $normalizedType,
+                'original_title' => $data['original_title'] ?? null,
             ],
             'started_at' => now(),
         ]);
 
-        // 5. Notificar al daemon Python FlixGrab y garantizar ejecutor en segundo plano
-        $dispatchedToDaemon = $this->notifyDaemonNewJob($downloadJob);
-        $this->lastDaemonNotified = $dispatchedToDaemon;
-        $realResolver->ensureBackgroundDownloadRunning($downloadJob);
-
-        if (!$dispatchedToDaemon) {
+        // 5. Despachar el motor de descargas (ProcessMediaDownload para flujo OTTSync/FlixGrab)
+        if ($isOttPipelineRequest) {
+            $this->lastDaemonNotified = false;
             try {
-                QueueDownloadJob::dispatch($downloadJob->id);
+                ProcessMediaDownload::dispatch($sourceUrl, $resolvedTitleId);
             } catch (\Throwable $e) {
-                Log::warning("No fue posible despachar a la cola de Laravel: " . $e->getMessage());
+                Log::warning("No fue posible despachar ProcessMediaDownload para título #{$resolvedTitleId}: " . $e->getMessage());
+            }
+        } else {
+            $dispatchedToDaemon = $this->notifyDaemonNewJob($downloadJob);
+            $this->lastDaemonNotified = $dispatchedToDaemon;
+            $realResolver->ensureBackgroundDownloadRunning($downloadJob);
+
+            if (!$dispatchedToDaemon) {
+                try {
+                    QueueDownloadJob::dispatch($downloadJob->id);
+                } catch (\Throwable $e) {
+                    Log::warning("No fue posible despachar a la cola de Laravel: " . $e->getMessage());
+                }
             }
         }
 
-        return $downloadJob->fresh();
+        $freshJob = $downloadJob->fresh();
+        $freshJob->wasRecentlyCreated = true;
+
+        return $freshJob;
+    }
+
+    /**
+     * Resuelve un Title existente en base de datos o lo crea a partir de los metadatos de OTTSync
+     * para garantizar siempre un title_id interno válido.
+     */
+    public function resolveOrCreateTitle(array $data, string $titleName = '', string $provider = 'netflix', string $sourceUrl = ''): ?Title
+    {
+        try {
+            if (!empty($data['title_id']) && is_numeric($data['title_id'])) {
+                $existing = Title::find((int) $data['title_id']);
+                if ($existing) {
+                    return $existing;
+                }
+            }
+
+            if (!empty($data['content_id']) && is_numeric($data['content_id'])) {
+                $existing = Title::find((int) $data['content_id']);
+                if ($existing) {
+                    return $existing;
+                }
+            }
+
+            $cleanName = trim($titleName ?: (string) ($data['title'] ?? $data['name'] ?? ''));
+            if ($cleanName === '') {
+                return null;
+            }
+
+            $baseSlug = Str::slug($cleanName) ?: ('title-' . time());
+            $existing = Title::where('name', $cleanName)
+                ->orWhere('slug', $baseSlug)
+                ->first();
+
+            if ($existing) {
+                $updates = [];
+                if ((empty($existing->poster_url) || str_contains((string) $existing->poster_url, 'placeholder')) && !empty($data['poster_url'])) {
+                    $updates['poster_url'] = $data['poster_url'];
+                }
+                if ((empty($existing->backdrop_url) || str_contains((string) $existing->backdrop_url, 'placeholder')) && (!empty($data['backdrop_url']) || !empty($data['poster_url']))) {
+                    $updates['backdrop_url'] = $data['backdrop_url'] ?? $data['poster_url'];
+                }
+                if (empty($existing->description) && !empty($data['overview'])) {
+                    $updates['description'] = $data['overview'];
+                }
+                if (!empty($updates)) {
+                    $existing->update($updates);
+                }
+                return $existing;
+            }
+
+            $slug = $baseSlug;
+            $counter = 1;
+            while (Title::where('slug', $slug)->exists()) {
+                $slug = "{$baseSlug}-{$counter}";
+                $counter++;
+            }
+
+            $year = (int) ($data['year'] ?? $data['release_year'] ?? date('Y'));
+            if ($year < 1900 || $year > 2100) {
+                $year = (int) date('Y');
+            }
+
+            $type = $this->normalizeTitleType($data['type'] ?? $data['media_type'] ?? null, $cleanName);
+            $poster = $data['poster_url'] ?? $data['poster'] ?? '/placeholder-poster.png';
+            $backdrop = $data['backdrop_url'] ?? $poster;
+
+            return Title::create([
+                'name' => $cleanName,
+                'slug' => $slug,
+                'type' => $type,
+                'description' => trim((string) ($data['overview'] ?? $data['description'] ?? "Contenido {$provider} en cola de descarga FlixGrab.")),
+                'poster_url' => $poster,
+                'backdrop_url' => $backdrop,
+                'release_year' => $year,
+                'genre' => trim((string) ($data['genre'] ?? 'Streaming')) ?: 'Streaming',
+                'provider' => $provider ?: 'netflix',
+                'source_type' => 'ott',
+                'stream_path' => null,
+                'duration_seconds' => 0,
+            ]);
+        } catch (\Throwable $e) {
+            Log::warning("DownloadService::resolveOrCreateTitle fallback: " . $e->getMessage());
+            return null;
+        }
+    }
+
+    protected function normalizeTitleType(?string $rawType, string $titleName = ''): string
+    {
+        $val = strtolower(trim((string) $rawType));
+        if (in_array($val, ['series', 'serie', 'tv', 'show', 'tv_show'], true)) {
+            return 'series';
+        }
+        if (in_array($val, ['movie', 'pelicula', 'película', 'film'], true)) {
+            return 'movie';
+        }
+        if (class_exists(\App\Services\OttSyncService::class) && $titleName !== '') {
+            $detected = \App\Services\OttSyncService::normalizeMediaType(null, $titleName);
+            return $detected === 'series' ? 'series' : 'movie';
+        }
+        return 'movie';
     }
 
     /**

@@ -338,6 +338,7 @@ const INITIAL_DEMO_TASKS = [];
 export default function OttSyncManagement({
   connectedPlatforms: propConnectedPlatforms = [],
   initialView = 'all',
+  onNavigateToDownloads = null,
 } = {}) {
   // Estado principal de proveedores y tareas (Persistido en localStorage y BD)
   const [providers, setProviders] = useState(DEFAULT_PROVIDERS);
@@ -426,15 +427,21 @@ export default function OttSyncManagement({
   // Sistema de Notificaciones Toast Institucional
   const [toast, setToast] = useState(null);
 
-  const showToast = useCallback((type, message, title = '') => {
-    setToast({ type, message, title });
+  const showToast = useCallback((type, message, title = '', options = null) => {
+    setToast({
+      type,
+      message,
+      title,
+      actionLabel: options?.actionLabel || null,
+      onAction: typeof options?.onAction === 'function' ? options.onAction : null,
+    });
   }, []);
 
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => {
       setToast(null);
-    }, 4500);
+    }, toast.onAction ? 7000 : 4500);
     return () => clearTimeout(timer);
   }, [toast]);
 
@@ -934,6 +941,20 @@ export default function OttSyncManagement({
           <div className="flex-1 text-sm">
             {toast.title && <p className="font-semibold text-white">{toast.title}</p>}
             <p className="text-xs text-zinc-300 mt-0.5">{toast.message}</p>
+            {toast.actionLabel && toast.onAction && (
+              <button
+                type="button"
+                onClick={() => {
+                  const fn = toast.onAction;
+                  setToast(null);
+                  fn();
+                }}
+                className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40 transition-colors cursor-pointer"
+              >
+                <DownloadCloud className="w-3 h-3" />
+                <span>{toast.actionLabel}</span>
+              </button>
+            )}
           </div>
           <button
             onClick={() => setToast(null)}
@@ -1295,6 +1316,7 @@ export default function OttSyncManagement({
             allTasks={tasks}
             activeDownloadingTasks={tasks.filter((t) => t.status === 'downloading')}
             showToast={showToast}
+            onNavigateToDownloads={onNavigateToDownloads}
             onTaskCreated={(newTask) => {
               if (newTask) {
                 setTasks((prev) => [newTask, ...prev.filter((t) => t.id !== newTask.id && t.title !== newTask.title)]);

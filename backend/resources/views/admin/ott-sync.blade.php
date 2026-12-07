@@ -419,8 +419,8 @@
                             <!-- ESTADO 3: "+ FlixGrab / Descargar" (Rojo/Naranja) -->
                             <template x-if="!item.is_already_downloaded && !item.is_downloading && item.status !== 'En Catálogo' && item.status !== 'Descargando'">
                                 <button type="button"
-                                        @click="enqueueDownload(item)"
-                                        class="flex items-center justify-center gap-1.5 w-full py-1.5 px-2 rounded-[6px] text-xs font-bold bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/40 transition active:scale-95 cursor-pointer shadow-sm">
+                                        @click="startFlixGrabDownload(item)"
+                                        class="flex items-center justify-center gap-1.5 w-full py-1.5 px-2 rounded-[6px] text-xs font-bold bg-gradient-to-r from-rose-600 to-orange-600 hover:from-rose-500 hover:to-orange-500 text-white border border-orange-500/40 transition active:scale-95 cursor-pointer shadow-sm">
                                     <i class="fa-solid fa-arrow-down text-[10px]"></i>
                                     <span>+ FlixGrab / Descargar</span>
                                 </button>
@@ -823,74 +823,87 @@
                     this.playerOpen = false;
                 },
 
-                enqueueDownload(item) {
+                async startFlixGrabDownload(item) {
                     const slug = (item.title || 'media').toLowerCase().replace(/[^a-z0-9]/g, '_');
                     const prov = (item.provider || item.platform || 'netflix').toLowerCase();
-                    const newPath = item.localFilePath || `/var/www/html/storage/media/${prov}/${slug}.mp4`;
-
-                    const newTask = {
-                        id: 'temp_' + Date.now(),
-                        title: item.title,
-                        platform: prov.toUpperCase(),
-                        provider: prov,
-                        poster: item.poster || item.poster_url,
-                        poster_url: item.poster_url || item.poster,
-                        quality: item.quality || '1080p',
-                        status: 'downloading',
-                        progress: 5.0,
-                        speed: 'Iniciando descarga...',
-                        localFilePath: newPath
-                    };
-
-                    this.queueTasks.unshift(newTask);
-                    this.persistQueue();
-
-                    // Marcar estado reactivo inmediato en la tarjeta
-                    item.is_downloading = true;
-                    item.status = 'Descargando';
-                    item.progress = 5.0;
-
-                    // Cambiar a la vista de cola para feedback inmediato
-                    this.activeTab = 'queue';
+                    const downloadUrl = item.web_url || item.download_url || item.source_url || '';
+                    const numericTitleId = Number.isInteger(Number(item.title_id)) && Number(item.title_id) > 0
+                        ? Number(item.title_id)
+                        : null;
+                    const mediaType = (item.media_type || item.type) === 'series' || (item.media_type || item.type) === 'Serie'
+                        ? 'series'
+                        : 'movie';
 
                     const payload = {
+                        title_id: numericTitleId,
+                        download_url: downloadUrl,
+                        source_url: downloadUrl,
+                        content_id: numericTitleId ? String(numericTitleId) : String(item.unique_id || item.id || slug),
                         title: item.title,
                         original_title: item.original_title || item.title,
                         provider: prov,
-                        media_type: item.media_type || (item.seasons ? 'series' : 'movie'),
-                        poster_url: item.poster || item.poster_url,
-                        quality: '1080p',
-                        target_folder: `/storage/media/${prov}/${slug}`,
+                        media_type: mediaType,
+                        type: mediaType,
+                        poster_url: item.poster_url || item.poster || null,
+                        backdrop_url: item.backdrop_url || item.poster_url || item.poster || null,
                         overview: item.overview || '',
-                        year: item.year || ''
+                        year: item.year || item.release_year || null,
+                        genre: item.genre || 'Streaming',
+                        quality: item.quality || '1080p',
+                        priority: 3
                     };
 
-                    fetch('/api/ott-providers/download', {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'Accept': 'application/json'
-                        },
-                        body: JSON.stringify(payload)
-                    })
-                    .then(r => r.json())
-                    .then(data => {
-                        console.log('[FlixGrab] Respuesta inicio de descarga:', data);
-                        if (data && data.task) {
-                            newTask.id = data.task.id;
-                            if (data.task.file_path) {
-                                newTask.localFilePath = data.task.file_path;
-                                item.localFilePath = data.task.file_path;
-                                item.filePath = data.task.file_path;
-                            }
-                            this.persistQueue();
+                    try {
+                        const res = await fetch('/api/download/request', {
+                            method: 'POST',
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'Accept': 'application/json',
+                                'X-CSRF-TOKEN': '{{ csrf_token() }}'
+                            },
+                            body: JSON.stringify(payload)
+                        });
+                        const data = await res.json();
+                        if (!res.ok || !data.success) {
+                            alert(data.message || 'No se pudo encolar la descarga en FlixGrab.');
+                            return;
                         }
+
+                        const job = data.job || {};
+                        const resolvedTitleId = data.title_id || job.title_id || numericTitleId;
+                        const newTask = {
+                            id: job.id || data.download_job_id || ('job_' + Date.now()),
+                            title_id: resolvedTitleId,
+                            title: job.title || item.title,
+                            platform: prov.toUpperCase(),
+                            provider: prov,
+                            poster: item.poster || item.poster_url,
+                            poster_url: item.poster_url || item.poster,
+                            quality: job.quality || item.quality || '1080p',
+                            status: job.status === 'READY' ? 'completed' : (job.status === 'DOWNLOADING' || job.status === 'PROCESSING' ? 'downloading' : 'pending'),
+                            progress: Number(job.progress || 0),
+                            speed: job.download_speed || 'En cola...',
+                            localFilePath: job.hls_path || job.storage_path || item.localFilePath || ''
+                        };
+
+                        item.title_id = resolvedTitleId;
+                        item.is_downloading = true;
+                        item.status = 'Descargando';
+                        item.progress = newTask.progress;
+
+                        this.queueTasks = [newTask, ...this.queueTasks.filter(t => t.id !== newTask.id && t.title !== newTask.title)];
+                        this.persistQueue();
+                        this.activeTab = 'queue';
+                        alert(`Descarga encolada: "${newTask.title}" (Title ID #${resolvedTitleId || 'N/A'})`);
                         this.startTasksPolling();
-                    })
-                    .catch(err => {
-                        console.warn('[FlixGrab] Error POST descarga:', err);
-                        this.startTasksPolling();
-                    });
+                    } catch (err) {
+                        console.error('[FlixGrab] Error en POST /api/download/request:', err);
+                        alert('Error al conectar con POST /api/download/request.');
+                    }
+                },
+
+                enqueueDownload(item) {
+                    return this.startFlixGrabDownload(item);
                 },
 
                 syncResultsWithTasks() {

@@ -132,6 +132,7 @@ const SUGGESTION_CHIPS = [
 export default function OttRemoteCatalogExplorer({
   onTaskCreated,
   showToast,
+  onNavigateToDownloads = null,
   connectedProviders = [],
   targetProviderFromParent = null,
   activeDownloadingTasks = [],
@@ -289,6 +290,7 @@ export default function OttRemoteCatalogExplorer({
 
     try {
       const res = await api.post('/admin/ott-providers/extract-access', {
+        title_id: Number.isInteger(Number(item.title_id)) && Number(item.title_id) > 0 ? Number(item.title_id) : null,
         title: item.title,
         original_title: item.original_title || item.title,
         provider: assignedProvider,
@@ -296,6 +298,12 @@ export default function OttRemoteCatalogExplorer({
         media_type: item.media_type || item.type || 'movie',
         web_url: item.web_url || null,
         app_url: item.app_url || null,
+        poster_url: item.poster_url || item.poster || null,
+        backdrop_url: item.backdrop_url || item.poster_url || item.poster || null,
+        overview: item.overview || item.description || null,
+        year: item.year || item.release_year || null,
+        genre: item.genre || null,
+        ensure_title: true,
       });
 
       if (res?.data?.success) {
@@ -377,6 +385,193 @@ export default function OttRemoteCatalogExplorer({
       setSavingAccessJson(false);
     }
   }, [accessModalItem, accessModalData, savingAccessJson, showToast]);
+
+  const isGenericOttSearchUrl = useCallback((url) => {
+    if (!url || typeof url !== 'string') return true;
+    const trimmed = url.trim();
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) return true;
+    return /\/search(?:\?|\/|$)|[?&]q=|[?&]k=/i.test(trimmed);
+  }, []);
+
+  /**
+   * Inicia la descarga en el motor FlixGrab / ProcessMediaDownload llamando a POST /api/download/request
+   * con el title_id interno de BD, la URL oficial de la plataforma (ej: https://www.netflix.com/title/...)
+   * y los metadatos del resultado de OTTSync.
+   */
+  const startFlixGrabDownload = useCallback(
+    async (item, explicitUrl = null, explicitTitleId = null) => {
+      if (!item || !item.title) return;
+
+      const submitKey = String(item.id || item.unique_id || item.title);
+      if (submittingTitles[submitKey]) return;
+
+      const assignedProvider = resolveTargetProvider(item);
+      const normalizedMediaType =
+        (item.media_type || item.type) === 'series' || (item.media_type || item.type) === 'Serie'
+          ? 'series'
+          : 'movie';
+
+      setSubmittingTitles((prev) => ({ ...prev, [submitKey]: true }));
+
+      try {
+        let resolvedUrl = (explicitUrl || item.web_url || '').trim();
+        let resolvedTitleId =
+          Number.isInteger(Number(explicitTitleId)) && Number(explicitTitleId) > 0
+            ? Number(explicitTitleId)
+            : Number.isInteger(Number(item.title_id)) && Number(item.title_id) > 0
+              ? Number(item.title_id)
+              : null;
+
+        // 1. Si falta la URL directa (la misma que muestra el modal) o el title_id interno en BD, resolverlos vía extract-access
+        if (!resolvedTitleId || isGenericOttSearchUrl(resolvedUrl)) {
+          const accessRes = await api.post('/admin/ott-providers/extract-access', {
+            title_id: resolvedTitleId,
+            title: item.title,
+            original_title: item.original_title || item.title,
+            provider: assignedProvider,
+            platform: item.platform || assignedProvider,
+            media_type: normalizedMediaType,
+            web_url: resolvedUrl || null,
+            app_url: item.app_url || null,
+            poster_url: item.poster_url || item.poster || null,
+            backdrop_url: item.backdrop_url || item.poster_url || item.poster || null,
+            overview: item.overview || item.description || '',
+            year: item.year || item.release_year || null,
+            genre: item.genre || 'Streaming',
+            ensure_title: true,
+          });
+
+          if (accessRes?.data?.url) {
+            resolvedUrl = String(accessRes.data.url).trim();
+          }
+          if (accessRes?.data?.title_id) {
+            resolvedTitleId = Number(accessRes.data.title_id);
+          }
+        }
+
+        if (!resolvedUrl) {
+          throw new Error('No se pudo obtener una URL de descarga válida para este título.');
+        }
+
+        // 2. Llamar al endpoint oficial POST /api/download/request del motor de descargas
+        const downloadRes = await api.post('/download/request', {
+          title_id: resolvedTitleId,
+          download_url: resolvedUrl,
+          source_url: resolvedUrl,
+          content_id: resolvedTitleId ? String(resolvedTitleId) : String(item.unique_id || item.id || ''),
+          title: item.title,
+          original_title: item.original_title || item.title,
+          provider: assignedProvider,
+          media_type: normalizedMediaType,
+          type: normalizedMediaType,
+          poster_url: item.poster_url || item.poster || null,
+          backdrop_url: item.backdrop_url || item.poster_url || item.poster || null,
+          overview: item.overview || item.description || '',
+          year: item.year || item.release_year || null,
+          genre: item.genre || 'Streaming',
+          quality: item.quality || '1080p',
+          priority: 3,
+        });
+
+        const data = downloadRes?.data || {};
+        if (!data.success) {
+          throw new Error(data.message || 'No se pudo encolar la descarga en el servidor.');
+        }
+
+        const job = data.job || {};
+        const finalTitleId = data.title_id || job.title_id || resolvedTitleId;
+        const jobStatus = String(data.status || job.status || 'QUEUED').toUpperCase();
+        const isActiveDownloading = jobStatus === 'DOWNLOADING' || jobStatus === 'PROCESSING';
+
+        // 3. Actualizar la tarjeta en la grilla inmediatamente
+        setResults((prev) =>
+          prev.map((r) =>
+            r.id === item.id || r.title === item.title
+              ? {
+                  ...r,
+                  title_id: finalTitleId || r.title_id,
+                  web_url: resolvedUrl,
+                  download_job_id: job.id || data.download_job_id || r.download_job_id,
+                  download_status: jobStatus,
+                  is_in_queue: !isActiveDownloading && jobStatus !== 'READY',
+                  is_downloading: isActiveDownloading,
+                  is_already_downloaded: jobStatus === 'READY',
+                  progress: Number(data.progress ?? job.progress ?? 0),
+                }
+              : r
+          )
+        );
+
+        // Notificar a la cola local si el componente padre está suscrito
+        if (onTaskCreated && job.id) {
+          onTaskCreated({
+            id: job.id,
+            title_id: finalTitleId,
+            title: job.title || item.title,
+            provider: job.provider || assignedProvider,
+            media_type: normalizedMediaType,
+            poster_url: item.poster_url || item.poster,
+            quality: job.quality || '1080p',
+            status:
+              jobStatus === 'READY'
+                ? 'completed'
+                : isActiveDownloading
+                  ? 'downloading'
+                  : 'pending',
+            progress: Number(job.progress || 0),
+            download_speed: job.download_speed || 'En cola...',
+            file_path: job.hls_path || job.storage_path || '',
+            download_url: resolvedUrl,
+          });
+        }
+
+        // Cerrar modal de acceso si la descarga se lanzó desde él
+        if (accessModalItem && (accessModalItem.id === item.id || accessModalItem.title === item.title)) {
+          handleCloseAccessModal();
+        }
+
+        // 4. Notificación clara de 'Descarga encolada' con acceso directo al estado de descargas
+        if (showToast) {
+          showToast(
+            'success',
+            `"${item.title}" (ID #${finalTitleId || 'N/A'}) enviada al motor FlixGrab desde ${resolvedUrl}.`,
+            'Descarga encolada',
+            onNavigateToDownloads
+              ? {
+                  actionLabel: 'Ver estado de descargas →',
+                  onAction: onNavigateToDownloads,
+                }
+              : null
+          );
+        }
+      } catch (err) {
+        const errMsg =
+          err?.response?.data?.message ||
+          err?.message ||
+          `No se pudo encolar la descarga para "${item.title}".`;
+        console.error('[FlixGrab] Error en startFlixGrabDownload:', err);
+        if (showToast) {
+          showToast('error', errMsg, 'Error al encolar descarga');
+        }
+      } finally {
+        setSubmittingTitles((prev) => {
+          const next = { ...prev };
+          delete next[submitKey];
+          return next;
+        });
+      }
+    },
+    [
+      submittingTitles,
+      resolveTargetProvider,
+      isGenericOttSearchUrl,
+      onTaskCreated,
+      accessModalItem,
+      handleCloseAccessModal,
+      showToast,
+      onNavigateToDownloads,
+    ]
+  );
 
   const handleOpenPlayer = useCallback((item) => {
     if (!item) {
@@ -988,25 +1183,49 @@ export default function OttRemoteCatalogExplorer({
                       </div>
                     </div>
                   ) : isInQueue ? (
-                    // Estado 3: En Cola (Ámbar)
+                    // Estado 3: En Cola (Ámbar) con acceso directo al monitor de descargas
                     <button
-                      disabled
-                      className="flex items-center justify-center gap-1.5 w-full py-2 px-2 rounded-lg text-xs font-semibold bg-amber-600/20 text-amber-300 border border-amber-500/40 cursor-not-allowed shadow-sm"
+                      type="button"
+                      onClick={() => {
+                        if (onNavigateToDownloads) onNavigateToDownloads();
+                      }}
+                      className={`flex items-center justify-center gap-1.5 w-full py-2 px-2 rounded-lg text-xs font-semibold bg-amber-600/20 text-amber-300 border border-amber-500/40 shadow-sm ${
+                        onNavigateToDownloads ? 'hover:bg-amber-600/30 cursor-pointer transition-colors' : 'cursor-default'
+                      }`}
+                      title={onNavigateToDownloads ? 'Ir al monitor de estado de descargas' : 'Descarga encolada en FlixGrab'}
                     >
                       <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
                       <span className="truncate">En Cola FlixGrab...</span>
                     </button>
                   ) : (
-                    // Estado 4: Rojo/Naranja con icono de descarga "+ FlixGrab / Descargar" -> Abre modal pequeño con URL y credenciales visuales
-                    <div className="grid grid-cols-1 gap-1.5">
+                    // Estado 4: Botón Naranja/Rojo "+ FlixGrab / Descargar" conectado a POST /api/download/request + acceso rápido al modal de URL/credenciales
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={Boolean(submittingTitles[String(item.id || item.unique_id || item.title)])}
+                        onClick={() => startFlixGrabDownload(item)}
+                        className="flex items-center justify-center gap-1.5 flex-1 min-w-0 py-2 px-2.5 rounded-lg text-xs font-bold transition-all shadow-md shadow-red-950/40 bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 text-white active:scale-95 disabled:opacity-60 disabled:cursor-wait cursor-pointer"
+                        title="Encolar descarga completa en FlixGrab (POST /api/download/request)"
+                      >
+                        {submittingTitles[String(item.id || item.unique_id || item.title)] ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 text-white animate-spin shrink-0" />
+                            <span className="truncate">Encolando...</span>
+                          </>
+                        ) : (
+                          <>
+                            <DownloadCloud className="w-3.5 h-3.5 text-white shrink-0" />
+                            <span className="truncate">+ FlixGrab / Descargar</span>
+                          </>
+                        )}
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleOpenAccessModal(item)}
-                        className="flex items-center justify-center gap-1.5 w-full py-2 px-2.5 rounded-lg text-xs font-bold transition-all shadow-md shadow-red-950/40 bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 text-white active:scale-95 cursor-pointer"
-                        title="Extraer enlace directo y ver credenciales de acceso de la plataforma"
+                        className="p-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-amber-400 border border-zinc-700/80 transition-colors shrink-0 cursor-pointer"
+                        title="Ver URL directa y credenciales de la plataforma"
                       >
-                        <DownloadCloud className="w-3.5 h-3.5 text-white shrink-0" />
-                        <span className="truncate">+ FlixGrab / Descargar</span>
+                        <KeyRound className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   )}
@@ -1287,11 +1506,11 @@ export default function OttRemoteCatalogExplorer({
             </div>
 
             {/* Pie de acciones */}
-            <div className="px-4 py-3 border-t border-zinc-800/90 bg-zinc-950/60 flex items-center justify-end gap-2">
+            <div className="px-4 py-3 border-t border-zinc-800/90 bg-zinc-950/60 flex flex-wrap items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={handleCloseAccessModal}
-                className="px-3.5 py-2 text-xs font-semibold text-zinc-400 hover:text-white rounded-xl hover:bg-zinc-900 transition-colors cursor-pointer"
+                className="px-3 py-2 text-xs font-semibold text-zinc-400 hover:text-white rounded-xl hover:bg-zinc-900 transition-colors cursor-pointer"
               >
                 Cerrar
               </button>
@@ -1299,12 +1518,12 @@ export default function OttRemoteCatalogExplorer({
                 type="button"
                 onClick={handleSaveAccessJson}
                 disabled={accessModalLoading || savingAccessJson || !(accessModalData?.url || accessModalItem.web_url)}
-                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold text-white shadow-md transition-all ${
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition-all ${
                   accessModalLoading || savingAccessJson || !(accessModalData?.url || accessModalItem.web_url)
-                    ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
+                    ? 'bg-zinc-900 border-zinc-800 text-zinc-500 cursor-not-allowed'
                     : accessJsonSavedPath
-                      ? 'bg-emerald-600 hover:bg-emerald-500 active:scale-95 cursor-pointer'
-                      : 'bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 active:scale-95 cursor-pointer'
+                      ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300 hover:bg-emerald-900/70 cursor-pointer'
+                      : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700 text-zinc-200 cursor-pointer'
                 }`}
               >
                 {savingAccessJson ? (
@@ -1315,12 +1534,44 @@ export default function OttRemoteCatalogExplorer({
                 ) : accessJsonSavedPath ? (
                   <>
                     <Check className="w-3.5 h-3.5" />
-                    <span>Guardado en datos.json</span>
+                    <span>datos.json</span>
                   </>
                 ) : (
                   <>
                     <Save className="w-3.5 h-3.5" />
                     <span>Guardar datos.json</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  startFlixGrabDownload(
+                    accessModalItem,
+                    accessModalData?.url || accessModalItem.web_url,
+                    accessModalData?.title_id || accessModalItem.title_id
+                  )
+                }
+                disabled={
+                  accessModalLoading ||
+                  !(accessModalData?.url || accessModalItem.web_url) ||
+                  Boolean(submittingTitles[String(accessModalItem.id || accessModalItem.unique_id || accessModalItem.title)])
+                }
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold text-white shadow-md transition-all ${
+                  accessModalLoading || !(accessModalData?.url || accessModalItem.web_url)
+                    ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
+                    : 'bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 active:scale-95 cursor-pointer'
+                }`}
+              >
+                {submittingTitles[String(accessModalItem.id || accessModalItem.unique_id || accessModalItem.title)] ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Encolando...</span>
+                  </>
+                ) : (
+                  <>
+                    <DownloadCloud className="w-3.5 h-3.5" />
+                    <span>+ FlixGrab / Descargar</span>
                   </>
                 )}
               </button>

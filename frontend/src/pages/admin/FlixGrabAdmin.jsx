@@ -164,6 +164,8 @@ export default function FlixGrabAdmin() {
         !q ||
         j.title?.toLowerCase().includes(q) ||
         j.source_url?.toLowerCase().includes(q) ||
+        j.download_url?.toLowerCase().includes(q) ||
+        String(j.title_id || '').includes(q) ||
         j.job_id?.toLowerCase().includes(q);
 
       if (!matchQuery) return false;
@@ -384,10 +386,15 @@ export default function FlixGrabAdmin() {
                         <div className="font-semibold text-white max-w-xs truncate" title={job.title}>
                           {job.title}
                         </div>
-                        <div className="text-[10px] text-zinc-500 truncate max-w-xs" title={job.source_url}>
-                          {job.source_url}
+                        <div className="text-[10px] text-zinc-500 truncate max-w-xs" title={job.download_url || job.source_url}>
+                          {job.download_url || job.source_url}
                         </div>
-                        <div className="flex items-center gap-1.5 mt-1">
+                        <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                          {job.title_id && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] bg-orange-950/70 text-orange-300 border border-orange-500/30 font-mono">
+                              Title #{job.title_id}
+                            </span>
+                          )}
                           <span className="px-1.5 py-0.5 rounded text-[9px] bg-zinc-800 text-zinc-300 font-mono">
                             {job.provider || 'FlixGrab'}
                           </span>

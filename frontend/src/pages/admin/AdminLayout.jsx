@@ -514,11 +514,17 @@ const AdminLayout = ({ onBackToBrowse }) => {
               )}
 
               {(activeTab === 'ott_sync' || activeTab === 'ott-sync') && (
-                <OttSyncManagement initialView="dashboard" />
+                <OttSyncManagement
+                  initialView="dashboard"
+                  onNavigateToDownloads={() => handleSelectTab('downloads', '/admin/downloads')}
+                />
               )}
 
               {(activeTab === 'ott_queue' || activeTab === 'ott-queue') && (
-                <OttSyncManagement initialView="queue" />
+                <OttSyncManagement
+                  initialView="queue"
+                  onNavigateToDownloads={() => handleSelectTab('downloads', '/admin/downloads')}
+                />
               )}
 
               {(activeTab === 'downloads' || activeTab === 'ingest' || activeTab === 'flixgrab' || activeTab === 'ingestion') && (

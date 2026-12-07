@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Jobs\ProcessMediaDownload;
 use App\Models\DownloadJob;
 use App\Services\DownloadService;
 use Illuminate\Http\JsonResponse;
@@ -20,16 +21,26 @@ class DownloadController extends Controller
 
     /**
      * POST /api/download/request
-     * Solicitar una nueva descarga controlada por FlixGrab.
+     * Solicitar una nueva descarga controlada por FlixGrab / ProcessMediaDownload.
      */
     public function requestDownload(Request $request): JsonResponse
     {
         $validator = Validator::make($request->all(), [
-            'source_url' => 'nullable|string|max:1000',
-            'url' => 'nullable|string|max:1000',
+            'title_id' => 'nullable|integer|min:1',
+            'download_url' => 'nullable|string|max:2000',
+            'source_url' => 'required_without_all:url,download_url,content_id,title_id|nullable|string|max:2000',
+            'url' => 'required_without_all:source_url,download_url,content_id,title_id|nullable|string|max:2000',
             'title' => 'nullable|string|max:255',
+            'original_title' => 'nullable|string|max:255',
             'content_id' => 'nullable|string|max:100',
             'provider' => 'nullable|string|max:50',
+            'media_type' => 'nullable|string|max:30',
+            'type' => 'nullable|string|max:30',
+            'poster_url' => 'nullable|string|max:2000',
+            'backdrop_url' => 'nullable|string|max:2000',
+            'overview' => 'nullable|string|max:5000',
+            'year' => 'nullable',
+            'genre' => 'nullable|string|max:100',
             'priority' => 'nullable|integer|min:1|max:10',
             'quality' => 'nullable|string|max:30',
         ]);
@@ -58,6 +69,10 @@ class DownloadController extends Controller
                         ? "Descarga iniciada inmediatamente para '{$job->title}'."
                         : "Descarga encolada para '{$job->title}'."),
                 'job' => $job,
+                'job_id' => $job->job_id,
+                'download_job_id' => $job->id,
+                'title_id' => $job->title_id,
+                'download_url' => $job->download_url ?: $job->source_url,
                 'status' => $job->status,
                 'progress' => (float) $job->progress,
                 'download_speed' => $job->download_speed,
@@ -155,6 +170,7 @@ class DownloadController extends Controller
             $query->where(function ($q) use ($search) {
                 $q->where('title', 'LIKE', "%{$search}%")
                   ->orWhere('source_url', 'LIKE', "%{$search}%")
+                  ->orWhere('download_url', 'LIKE', "%{$search}%")
                   ->orWhere('content_id', 'LIKE', "%{$search}%");
             });
         }
@@ -239,7 +255,12 @@ class DownloadController extends Controller
             'completed_at' => null,
         ]);
 
-        $daemonNotified = $this->downloadService->notifyDaemonNewJob($job);
+        $daemonNotified = false;
+        if (!empty($job->download_url) && !empty($job->title_id)) {
+            ProcessMediaDownload::dispatch($job->download_url, $job->title_id);
+        } else {
+            $daemonNotified = $this->downloadService->notifyDaemonNewJob($job);
+        }
 
         return response()->json([
             'success' => true,
