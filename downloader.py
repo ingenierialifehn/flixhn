@@ -1,202 +1,156 @@
 #!/usr/bin/env python3
 """
-Daemon de Descarga (Paso 1) - OTTSync / FlixHN
-----------------------------------------------
-Descarga un archivo binario de video desde una URL dada utilizando la librería
-`requests` en modo streaming y lo almacena temporalmente en `temp_downloads/`
-con el nombre correspondiente al ID del título.
-
-Uso desde la línea de comandos:
-    python downloader.py <url> <title_id>
-
-Ejemplo:
-    python downloader.py https://example.com/video_demo.mp4 1024
+Descargador de video con urllib y reintentos (Paso 1) - FlixHN
+Uso: python3 downloader.py <url> <title_id>
 """
 
-import argparse
-import logging
 import re
 import sys
+import time
+from http.client import IncompleteRead
 from pathlib import Path
-from typing import List, Optional
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
-import requests
-
-# Configuración básica del sistema de registro (logs)
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
-logger = logging.getLogger("ottsync_downloader")
-
-# Constantes de configuración
 TEMP_DOWNLOADS_DIR = Path("temp_downloads")
-CHUNK_SIZE = 1024 * 1024  # 1 MB por bloque para descargas eficientes en memoria
-DEFAULT_TIMEOUT = (10, 60)  # (timeout de conexión, timeout de lectura) en segundos
+CHUNK_SIZE = 1024 * 1024  # 1 MB
+DEFAULT_TIMEOUT = 60  # segundos (urllib requiere un único número)
+MAX_RETRIES = 3
+RETRY_DELAY_SECONDS = 5
 DEFAULT_EXTENSION = ".mp4"
 ALLOWED_EXTENSIONS = {".mp4", ".mkv", ".webm", ".mov", ".ts", ".avi", ".bin"}
 
 
+def log_info(message: str) -> None:
+    print(f"[INFO] {message}", file=sys.stdout, flush=True)
+
+
+def log_error(message: str) -> None:
+    print(f"[ERROR] {message}", file=sys.stderr, flush=True)
+
+
 def sanitize_title_id(title_id: str) -> str:
-    """
-    Limpia el ID del título para evitar caracteres inválidos o rutas peligrosas
-    (como '..' o separadores de directorio) al construir el nombre del archivo.
-    """
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", title_id.strip())
-    cleaned = cleaned.strip("._")
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]", "_", title_id.strip()).strip("._")
     if not cleaned:
-        raise ValueError(f"El title_id proporcionado no es válido: '{title_id}'")
+        raise ValueError(f"title_id inválido: '{title_id}'")
     return cleaned
 
 
 def resolve_output_filename(url: str, title_id: str) -> str:
-    """
-    Construye el nombre final del archivo usando el ID del título.
-    Si el title_id ya incluye una extensión conocida, la conserva; de lo contrario,
-    toma la extensión desde la URL o usa '.mp4' por defecto.
-    """
     safe_id = sanitize_title_id(title_id)
-
-    # Si el ID ya tiene una extensión soportada, no la duplicamos
-    existing_suffix = Path(safe_id).suffix.lower()
-    if existing_suffix in ALLOWED_EXTENSIONS:
+    if Path(safe_id).suffix.lower() in ALLOWED_EXTENSIONS:
         return safe_id
-
-    # Intentar detectar la extensión desde la ruta de la URL
-    url_path = urlparse(url).path
-    url_suffix = Path(url_path).suffix.lower()
+    url_suffix = Path(urlparse(url).path).suffix.lower()
     extension = url_suffix if url_suffix in ALLOWED_EXTENSIONS else DEFAULT_EXTENSION
-
     return f"{safe_id}{extension}"
 
 
+def cleanup_part(part_path: Path) -> None:
+    if part_path.exists():
+        try:
+            part_path.unlink()
+        except OSError:
+            pass
+
+
 def download_video(url: str, title_id: str, output_dir: Path = TEMP_DOWNLOADS_DIR) -> Path:
-    """
-    Descarga un archivo binario desde `url` y lo guarda en `output_dir`
-    con el nombre basado en `title_id`.
-
-    Args:
-        url: URL de origen del video (por ejemplo, enlace crudo de OTTSync).
-        title_id: Identificador único del título a descargar.
-        output_dir: Carpeta destino para los archivos temporales.
-
-    Returns:
-        Path del archivo descargado exitosamente.
-
-    Raises:
-        ValueError: Si la URL o el title_id son inválidos.
-        requests.RequestException: Si ocurre un error HTTP o de red.
-        OSError: Si ocurre un error al escribir en disco.
-    """
-    # Validar esquema básico de la URL
-    parsed_url = urlparse(url)
-    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"URL inválida: '{url}'. Debe comenzar con http:// o https://")
 
-    # Crear la carpeta temp_downloads/ si aún no existe
     output_dir.mkdir(parents=True, exist_ok=True)
-
     filename = resolve_output_filename(url, title_id)
     final_path = output_dir / filename
-    temp_part_path = output_dir / f"{filename}.part"
+    part_path = output_dir / f"{filename}.part"
 
-    headers = {
-        "User-Agent": "FlixHN-OTTSync-Downloader/1.0",
-    }
+    headers = {"User-Agent": "FlixHN-OTTSync-Downloader/1.0"}
+    log_info(f"Iniciando descarga para título '{title_id}' desde: {url}")
 
-    logger.info("Iniciando descarga para título '%s' desde: %s", title_id, url)
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            req = Request(url, headers=headers)
+            with urlopen(req, timeout=DEFAULT_TIMEOUT) as response:
+                raw_length = response.headers.get("Content-Length")
+                total_bytes = int(raw_length) if raw_length and raw_length.isdigit() else 0
+                downloaded_bytes = 0
+                last_reported_pct = -1
 
-    try:
-        # Realizar solicitud GET en modo streaming para no cargar todo el video en RAM
-        with requests.get(url, headers=headers, stream=True, timeout=DEFAULT_TIMEOUT) as response:
-            # Lanza HTTPError si el código de estado es 4xx o 5xx
-            response.raise_for_status()
-
-            total_bytes = int(response.headers.get("Content-Length", 0))
-            downloaded_bytes = 0
-
-            # Escribir primero en un archivo temporal .part para evitar archivos corruptos
-            with open(temp_part_path, "wb") as file_handle:
-                for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
-                    if chunk:  # Filtrar chunks vacíos de keep-alive
-                        file_handle.write(chunk)
+                with open(part_path, "wb") as f:
+                    while True:
+                        chunk = response.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        f.write(chunk)
                         downloaded_bytes += len(chunk)
 
-            if downloaded_bytes == 0:
-                raise IOError("El archivo descargado está vacío (0 bytes).")
+                        if total_bytes > 0:
+                            pct = int((downloaded_bytes / total_bytes) * 100)
+                            if pct >= last_reported_pct + 10 or pct == 100:
+                                last_reported_pct = pct
+                                log_info(f"Progreso: {pct}% ({downloaded_bytes}/{total_bytes} bytes)")
 
-            # Mover el archivo temporal al nombre final una vez completada la descarga
-            temp_part_path.replace(final_path)
+                if downloaded_bytes == 0:
+                    raise IOError("El archivo descargado está vacío (0 bytes).")
 
-            if total_bytes > 0:
-                logger.info(
-                    "Descarga completada: '%s' (%d / %d bytes)",
-                    final_path,
-                    downloaded_bytes,
-                    total_bytes,
-                )
+                if total_bytes > 0 and downloaded_bytes < total_bytes:
+                    raise IOError(
+                        f"Descarga incompleta: {downloaded_bytes} de {total_bytes} bytes recibidos."
+                    )
+
+                part_path.replace(final_path)
+                log_info(f"Descarga completada: {final_path} ({downloaded_bytes} bytes)")
+                return final_path
+
+        except HTTPError as exc:
+            cleanup_part(part_path)
+            log_error(f"Error HTTP ({exc.code}) en intento {attempt}/{MAX_RETRIES}: {exc.reason}")
+            if 400 <= exc.code < 500 and exc.code not in (408, 429):
+                raise
+            if attempt < MAX_RETRIES:
+                log_info(f"Reintentando en {RETRY_DELAY_SECONDS} segundos...")
+                time.sleep(RETRY_DELAY_SECONDS)
             else:
-                logger.info(
-                    "Descarga completada: '%s' (%d bytes)",
-                    final_path,
-                    downloaded_bytes,
-                )
+                raise
 
-            return final_path
+        except (URLError, TimeoutError, IncompleteRead, IOError) as exc:
+            cleanup_part(part_path)
+            log_error(f"Error de red/descarga en intento {attempt}/{MAX_RETRIES}: {exc}")
+            if attempt < MAX_RETRIES:
+                log_info(f"Reintentando en {RETRY_DELAY_SECONDS} segundos...")
+                time.sleep(RETRY_DELAY_SECONDS)
+            else:
+                raise
 
-    except Exception:
-        # Limpiar archivo parcial si la descarga falló a mitad de camino
-        if temp_part_path.exists():
-            try:
-                temp_part_path.unlink()
-            except OSError:
-                pass
-        raise
+        except Exception:
+            cleanup_part(part_path)
+            raise
 
-
-def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    """Define y analiza los argumentos recibidos por línea de comandos."""
-    parser = argparse.ArgumentParser(
-        description="Descarga un archivo de video binario desde una URL hacia temp_downloads/."
-    )
-    parser.add_argument(
-        "url",
-        help="URL del archivo de video a descargar (ej. https://ejemplo.com/video.mp4).",
-    )
-    parser.add_argument(
-        "title_id",
-        help="ID del título con el que se guardará el archivo descargado.",
-    )
-    return parser.parse_args(argv)
+    raise IOError("Máximo de reintentos alcanzado.")
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    """Punto de entrada principal del script CLI."""
-    args = parse_args(argv)
+def main() -> int:
+    if len(sys.argv) < 3:
+        log_error("Uso: python3 downloader.py <url> <title_id>")
+        return 1
+
+    url = sys.argv[1]
+    title_id = sys.argv[2]
 
     try:
-        download_video(args.url, args.title_id)
+        download_video(url, title_id)
         return 0
-    except ValueError as exc:
-        logger.error("Error de validación en los argumentos: %s", exc)
+    except HTTPError as exc:
+        log_error(f"Error HTTP ({exc.code}) al descargar '{url}': {exc.reason}")
         return 1
-    except requests.exceptions.Timeout:
-        logger.error("Error de descarga: tiempo de espera agotado al conectar con %s", args.url)
+    except URLError as exc:
+        log_error(f"Error de conexión al descargar '{url}': {exc.reason}")
         return 1
-    except requests.exceptions.HTTPError as exc:
-        status_code = exc.response.status_code if exc.response is not None else "desconocido"
-        logger.error("Error HTTP (%s) al descargar '%s': %s", status_code, args.url, exc)
-        return 1
-    except requests.exceptions.RequestException as exc:
-        logger.error("Error de red al descargar '%s': %s", args.url, exc)
-        return 1
-    except OSError as exc:
-        logger.error("Error de escritura en disco para el título '%s': %s", args.title_id, exc)
+    except TimeoutError:
+        log_error(f"Tiempo de espera agotado al descargar: {url}")
         return 1
     except Exception as exc:
-        logger.error("Error inesperado durante la descarga: %s", exc)
+        log_error(f"Error durante la descarga: {exc}")
         return 1
 
 
