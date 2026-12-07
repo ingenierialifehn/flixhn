@@ -301,6 +301,11 @@ class Title extends Model
         return $this->hasMany(PlaybackProgress::class);
     }
 
+    public function downloadJobs(): HasMany
+    {
+        return $this->hasMany(DownloadJob::class, 'title_id');
+    }
+
     public function scopeFeatured(Builder $query): Builder
     {
         return $query->where('is_featured', true);
