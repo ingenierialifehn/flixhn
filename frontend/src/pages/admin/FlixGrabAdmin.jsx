@@ -53,6 +53,10 @@ export default function FlixGrabAdmin() {
   const [newQuality, setNewQuality] = useState('1080p');
   const [submitting, setSubmitting] = useState(false);
 
+  // Estado de eliminación de trabajos
+  const [deletingJobId, setDeletingJobId] = useState(null);
+  const [jobToDelete, setJobToDelete] = useState(null);
+
   const showToast = useCallback((type, message) => {
     setFeedback({ type, message });
     setTimeout(() => {
@@ -124,6 +128,28 @@ export default function FlixGrabAdmin() {
       }
     } catch (e) {
       showToast('error', 'No fue posible cancelar el trabajo.');
+    }
+  };
+
+  // Eliminar trabajo de la lista (y detenerlo si está activo)
+  const handleDeleteJob = async (job) => {
+    const targetId = job?.id ?? job?.job_id;
+    if (!targetId) return;
+    setDeletingJobId(targetId);
+    try {
+      const res = await api.delete(`/admin/flixgrab/${targetId}`);
+      if (res.data?.success) {
+        setJobs((prev) => prev.filter((item) => (item.id ?? item.job_id) !== targetId));
+        showToast('success', res.data.message || 'Trabajo eliminado correctamente.');
+        setJobToDelete(null);
+        fetchJobs(true);
+      } else {
+        showToast('error', res.data?.message || 'No fue posible eliminar el trabajo.');
+      }
+    } catch (e) {
+      showToast('error', e.response?.data?.message || 'No fue posible eliminar el trabajo.');
+    } finally {
+      setDeletingJobId(null);
     }
   };
 
@@ -486,8 +512,9 @@ export default function FlixGrabAdmin() {
                         <div className="flex items-center justify-end gap-1.5">
                           {isActive && (
                             <button
+                              type="button"
                               onClick={() => handleCancelJob(job.id)}
-                              className="p-1.5 rounded-lg bg-zinc-800 hover:bg-red-950 text-zinc-400 hover:text-red-400 border border-zinc-700 transition-colors cursor-pointer"
+                              className="p-1.5 rounded-lg bg-zinc-800 hover:bg-amber-950 text-zinc-400 hover:text-amber-400 border border-zinc-700 transition-colors cursor-pointer"
                               title="Cancelar Descarga"
                             >
                               <X className="w-3.5 h-3.5" />
@@ -495,6 +522,7 @@ export default function FlixGrabAdmin() {
                           )}
                           {isError && (
                             <button
+                              type="button"
                               onClick={() => handleRetryJob(job.id)}
                               className="p-1.5 rounded-lg bg-zinc-800 hover:bg-amber-950 text-zinc-400 hover:text-amber-400 border border-zinc-700 transition-colors cursor-pointer"
                               title="Reintentar Descarga"
@@ -502,6 +530,19 @@ export default function FlixGrabAdmin() {
                               <RotateCcw className="w-3.5 h-3.5" />
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => setJobToDelete(job)}
+                            disabled={deletingJobId === (job.id ?? job.job_id)}
+                            className="p-1.5 rounded-lg bg-zinc-800 hover:bg-red-950 text-zinc-400 hover:text-red-400 border border-zinc-700 hover:border-red-500/40 transition-colors cursor-pointer disabled:opacity-50"
+                            title="Eliminar Descarga"
+                          >
+                            {deletingJobId === (job.id ?? job.job_id) ? (
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin text-red-400" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
+                          </button>
                         </div>
                       </td>
                     </tr>
@@ -596,6 +637,77 @@ export default function FlixGrabAdmin() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Confirmación para Eliminar Descarga */}
+      {jobToDelete && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+          onClick={() => {
+            if (!deletingJobId) setJobToDelete(null);
+          }}
+        >
+          <div
+            className="bg-zinc-900 border border-zinc-800 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl animate-scaleUp"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <span className="p-2 rounded-xl bg-red-600/20 text-red-400 border border-red-500/30">
+                  <Trash2 className="w-4 h-4" />
+                </span>
+                <div>
+                  <h3 className="text-base font-bold text-white">Eliminar descarga</h3>
+                  <p className="text-[11px] text-zinc-400">Esta acción eliminará el registro de la cola</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={Boolean(deletingJobId)}
+                onClick={() => setJobToDelete(null)}
+                className="text-zinc-400 hover:text-white cursor-pointer disabled:opacity-40"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-zinc-300 leading-relaxed">
+              ¿Deseas eliminar <strong className="text-white">"{jobToDelete.title || `Trabajo #${jobToDelete.id}`}"</strong>?{' '}
+              {['QUEUED', 'DOWNLOADING', 'PROCESSING'].includes(jobToDelete.status)
+                ? 'La descarga activa se detendrá y se limpiarán los archivos temporales incompletos.'
+                : 'Se eliminará el registro de la lista y cualquier archivo temporal residual.'}
+            </p>
+
+            <div className="pt-2 flex justify-end gap-2 border-t border-zinc-800">
+              <button
+                type="button"
+                disabled={Boolean(deletingJobId)}
+                onClick={() => setJobToDelete(null)}
+                className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-semibold rounded-xl cursor-pointer disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(deletingJobId)}
+                onClick={() => handleDeleteJob(jobToDelete)}
+                className="flex items-center gap-1.5 px-4 py-2 bg-[#E50914] hover:bg-red-700 text-white text-xs font-bold rounded-xl shadow-lg shadow-red-900/20 cursor-pointer disabled:opacity-60"
+              >
+                {deletingJobId ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Eliminando...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Eliminar</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       )}

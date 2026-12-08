@@ -122,4 +122,66 @@ class DownloadControllerTest extends TestCase
             ],
         ]);
     }
+
+    public function test_admin_can_delete_download_job_by_id(): void
+    {
+        $job = DownloadJob::create([
+            'job_id' => 'test-delete-job-1',
+            'content_id' => 'delete-1',
+            'title' => 'Job To Delete',
+            'source_url' => 'https://example.com/delete.mp4',
+            'storage_path' => '/storage/media/delete.mp4',
+            'status' => 'ERROR',
+        ]);
+
+        $response = $this->deleteJson("/api/admin/flixgrab/{$job->id}");
+        $response->assertStatus(200);
+        $response->assertJson([
+            'success' => true,
+            'deleted' => [
+                'id' => $job->id,
+                'job_id' => 'test-delete-job-1',
+                'title' => 'Job To Delete',
+            ],
+        ]);
+
+        $this->assertDatabaseMissing('download_jobs', [
+            'id' => $job->id,
+        ]);
+    }
+
+    public function test_admin_can_delete_download_job_by_uuid_on_download_prefix(): void
+    {
+        $job = DownloadJob::create([
+            'job_id' => 'test-delete-uuid-2',
+            'content_id' => 'delete-2',
+            'title' => 'Active Job To Delete',
+            'source_url' => 'https://example.com/delete2.mp4',
+            'storage_path' => '/storage/media/delete2.mp4',
+            'status' => 'QUEUED',
+        ]);
+
+        $response = $this->deleteJson('/api/admin/download/test-delete-uuid-2');
+        $response->assertStatus(200);
+        $response->assertJson([
+            'success' => true,
+            'deleted' => [
+                'id' => $job->id,
+                'was_active' => true,
+            ],
+        ]);
+
+        $this->assertDatabaseMissing('download_jobs', [
+            'id' => $job->id,
+        ]);
+    }
+
+    public function test_delete_nonexistent_download_job_returns_404(): void
+    {
+        $response = $this->deleteJson('/api/admin/flixgrab/999999');
+        $response->assertStatus(404);
+        $response->assertJson([
+            'success' => false,
+        ]);
+    }
 }

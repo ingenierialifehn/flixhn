@@ -115,10 +115,12 @@ Route::prefix('admin/download')->group(function () {
     Route::get('/jobs', [DownloadController::class, 'adminJobs']);
     Route::post('/{id}/priority', [DownloadController::class, 'updatePriority']);
     Route::post('/{id}/retry', [DownloadController::class, 'retryJob']);
+    Route::delete('/{id}', [DownloadController::class, 'destroy']);
 });
 Route::get('/admin/flixgrab/jobs', [DownloadController::class, 'adminJobs']);
 Route::post('/admin/flixgrab/{id}/priority', [DownloadController::class, 'updatePriority']);
 Route::post('/admin/flixgrab/{id}/retry', [DownloadController::class, 'retryJob']);
+Route::delete('/admin/flixgrab/{id}', [DownloadController::class, 'destroy']);
 
 Route::get('/media', [TitleController::class, 'index']);
 Route::get('/catalog', [TitleController::class, 'index']);

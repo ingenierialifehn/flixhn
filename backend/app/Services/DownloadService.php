@@ -555,6 +555,49 @@ class DownloadService
         ]);
 
         // Notificar al daemon para detener inmediatamente el proceso / descarga activa
+        $this->notifyDaemonCancelJob($job);
+
+        return $job->fresh();
+    }
+
+    /**
+     * Elimina un trabajo de descarga de la base de datos.
+     * Si está activo, solicita cancelación al daemon y limpia archivos temporales/incompletos.
+     */
+    public function deleteJob(int|string $id): ?array
+    {
+        $job = is_numeric($id) ? DownloadJob::find($id) : DownloadJob::where('job_id', $id)->first();
+        if (!$job) {
+            return null;
+        }
+
+        $jobId = $job->id;
+        $jobUuid = $job->job_id;
+        $jobTitle = $job->title ?: "Trabajo #{$jobId}";
+        $wasActive = $job->isActive();
+        $wasReady = $job->status === DownloadJob::STATUS_READY;
+
+        if ($wasActive) {
+            $this->notifyDaemonCancelJob($job);
+        }
+
+        $this->cleanupJobArtifacts($job, $wasReady);
+
+        $job->delete();
+
+        return [
+            'id' => $jobId,
+            'job_id' => $jobUuid,
+            'title' => $jobTitle,
+            'was_active' => $wasActive,
+        ];
+    }
+
+    /**
+     * Notifica al daemon FlixGrab para cancelar una descarga en curso.
+     */
+    protected function notifyDaemonCancelJob(DownloadJob $job): void
+    {
         try {
             $baseUrl = $this->getActiveDaemonUrl();
             $secret = (string) config('flixgrab.daemon_secret', '');
@@ -574,8 +617,73 @@ class DownloadService
         } catch (\Throwable $e) {
             Log::info("No fue posible notificar cancelación a daemon: " . $e->getMessage());
         }
+    }
 
-        return $job->fresh();
+    /**
+     * Limpia archivos temporales o incompletos asociados a un DownloadJob sin afectar medios ya catalogados.
+     */
+    protected function cleanupJobArtifacts(DownloadJob $job, bool $preserveCompletedMedia): void
+    {
+        try {
+            $storagePath = is_string($job->storage_path) ? trim($job->storage_path) : '';
+            if ($storagePath !== '') {
+                $partFile = $storagePath . '.part';
+                if (File::exists($partFile) && !File::isDirectory($partFile)) {
+                    @File::delete($partFile);
+                }
+
+                if (
+                    !$preserveCompletedMedia
+                    && File::exists($storagePath)
+                    && !File::isDirectory($storagePath)
+                    && !str_contains($storagePath, 'samples/sample.mp4')
+                    && $this->isPathInsideDirectory($storagePath, $this->storagePath)
+                ) {
+                    @File::delete($storagePath);
+                }
+            }
+
+            $localPath = is_string($job->local_path) ? trim($job->local_path) : '';
+            if (
+                !$preserveCompletedMedia
+                && $localPath !== ''
+                && File::exists($localPath)
+                && !File::isDirectory($localPath)
+                && !str_contains($localPath, 'samples/sample.mp4')
+                && (str_starts_with(str_replace('\\', '/', $localPath), '/var/www/temp_downloads/') || str_ends_with($localPath, '.part'))
+            ) {
+                @File::delete($localPath);
+            }
+
+            $hlsPath = is_string($job->hls_path) ? trim($job->hls_path) : '';
+            if (
+                !$preserveCompletedMedia
+                && $hlsPath !== ''
+                && File::isDirectory($hlsPath)
+                && $this->isPathInsideDirectory($hlsPath, $this->hlsStoragePath)
+            ) {
+                @File::deleteDirectory($hlsPath);
+            }
+        } catch (\Throwable $e) {
+            Log::warning("DownloadService::cleanupJobArtifacts error para job #{$job->id}: " . $e->getMessage());
+        }
+    }
+
+    /**
+     * Verifica que una ruta objetivo resida estrictamente dentro de un directorio base permitido.
+     */
+    protected function isPathInsideDirectory(string $targetPath, string $baseDirectory): bool
+    {
+        $realBase = realpath($baseDirectory);
+        $realTarget = realpath($targetPath);
+        if ($realBase === false || $realTarget === false) {
+            return false;
+        }
+
+        $normBase = rtrim(str_replace('\\', '/', $realBase), '/');
+        $normTarget = rtrim(str_replace('\\', '/', $realTarget), '/');
+
+        return $normTarget !== $normBase && str_starts_with($normTarget, $normBase . '/');
     }
 
     /**

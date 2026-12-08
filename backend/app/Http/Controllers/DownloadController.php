@@ -271,4 +271,36 @@ class DownloadController extends Controller
             'daemon_notified' => $daemonNotified,
         ]);
     }
+
+    /**
+     * DELETE /api/admin/flixgrab/{id}
+     * DELETE /api/admin/download/{id}
+     * Elimina un trabajo de descarga del panel FlixGrab (deteniéndolo primero si está activo).
+     */
+    public function destroy(Request $request, $id): JsonResponse
+    {
+        try {
+            $deleted = $this->downloadService->deleteJob($id);
+
+            if (!$deleted) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Trabajo de descarga no encontrado.',
+                ], 404);
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => "Trabajo '{$deleted['title']}' eliminado correctamente.",
+                'deleted' => $deleted,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error("Error en DownloadController@destroy #{$id}: " . $e->getMessage());
+
+            return response()->json([
+                'success' => false,
+                'message' => 'No fue posible eliminar el trabajo de descarga.',
+            ], 500);
+        }
+    }
 }
