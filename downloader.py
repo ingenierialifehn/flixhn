@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Descargador de video usando yt-dlp (Paso 1) - FlixHN
+Descargador de video usando curl (Paso 1) - FlixHN
 Uso: python3 downloader.py <url> <title_id>
 """
 import re
@@ -45,26 +45,34 @@ def download_video(url: str, title_id: str, output_dir: Path = TEMP_DOWNLOADS_DI
     log_info(f"Iniciando descarga para título '{title_id}' desde: {url}")
     
     try:
-        # Comando yt-dlp
+        # Comando curl con opciones para Netflix
         cmd = [
-            "yt-dlp",
-            "-o", str(output_dir / "%(id)s.%(ext)s"),
-            "--no-playlist",
-            "--quiet",
-            "--no-warnings",
+            "curl",
+            "-L",  # Seguir redirecciones
+            "-C", "-",  # Continuar descarga si se interrumpe
+            "-o", str(final_path),
+            "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            "-H", "Accept-Language: en-US,en;q=0.5",
+            "-H", "Accept-Encoding: gzip, deflate, br",
+            "-H", "Connection: keep-alive",
+            "-H", "Upgrade-Insecure-Requests: 1",
             url
         ]
         
         result = subprocess.run(cmd, capture_output=True, text=True)
         
         if result.returncode != 0:
-            raise RuntimeError(f"yt-dlp falló: {result.stderr}")
+            raise RuntimeError(f"curl falló: {result.stderr}")
         
-        # Verificar que el archivo existe
+        # Verificar que el archivo existe y no está vacío
         if not final_path.exists():
             raise FileNotFoundError(f"El archivo no se encontró después de la descarga: {final_path}")
         
-        log_info(f"Descarga completada: {final_path}")
+        if final_path.stat().st_size == 0:
+            raise IOError("El archivo descargado está vacío (0 bytes).")
+        
+        log_info(f"Descarga completada: {final_path} ({final_path.stat().st_size} bytes)")
         return final_path
         
     except Exception as e:
