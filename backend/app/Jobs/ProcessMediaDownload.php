@@ -39,6 +39,8 @@ class ProcessMediaDownload implements ShouldQueue
     private const DOWNLOAD_MAX_WAIT_SECONDS = 3600;
     private const CONVERSION_TIMEOUT_SECONDS = 3600;
 
+    private string $downloadDir = '/var/www/temp_downloads';
+
     /**
      * Crea una nueva instancia del Job.
      *
@@ -48,7 +50,9 @@ class ProcessMediaDownload implements ShouldQueue
     public function __construct(
         public string $url,
         public int|string $titleId,
-    ) {}
+    ) {
+        $this->downloadDir = '/var/www/temp_downloads';
+    }
 
     /**
      * Ejecuta el flujo completo:
@@ -112,7 +116,7 @@ class ProcessMediaDownload implements ShouldQueue
                 ->timeout(self::DOWNLOAD_MAX_WAIT_SECONDS)
                 ->start([$pythonBin, 'downloader.py', $this->url, (string) $this->titleId]);
 
-            // 4. Esperar a que termine la descarga monitoreando temp_downloads/
+            // 4. Esperar a que termine la descarga monitoreando el directorio de descargas
             $startedAt = time();
             $lastReportedBytes = 0;
 
@@ -124,7 +128,7 @@ class ProcessMediaDownload implements ShouldQueue
                 }
 
                 // Actualizar bytes_downloaded en vivo si el archivo .part está creciendo
-                $partialBytes = $this->measureTempDownloadBytes($workingDir, $safeTitleId);
+                $partialBytes = $this->measureTempDownloadBytes($safeTitleId);
                 if ($partialBytes > $lastReportedBytes) {
                     $lastReportedBytes = $partialBytes;
                     $downloadJob->update([
@@ -143,16 +147,16 @@ class ProcessMediaDownload implements ShouldQueue
                 );
             }
 
-            // Verificar que el archivo descargado exista en temp_downloads/
-            $downloadedFile = $this->findDownloadedFile($workingDir, $safeTitleId);
+            // Verificar que el archivo descargado exista en el directorio de descargas
+            $downloadedFile = $this->findDownloadedFile($safeTitleId);
             if ($downloadedFile === null || !File::exists($downloadedFile) || File::size($downloadedFile) === 0) {
                 throw new RuntimeException(
-                    "La descarga finalizó pero no se encontró un archivo válido en temp_downloads/ para el título #{$titleIdInt}."
+                    "La descarga finalizó pero no se encontró un archivo válido en {$this->downloadDir} para el título #{$titleIdInt}."
                 );
             }
 
             $fileSize = (int) File::size($downloadedFile);
-            $relativeInputFile = 'temp_downloads/' . basename($downloadedFile);
+            $relativeInputFile = rtrim($this->downloadDir, '/\\') . '/' . basename($downloadedFile);
             $relativeOutputDir = "media/movies/{$safeTitleId}/";
 
             $downloadJob->update([
@@ -320,11 +324,11 @@ class ProcessMediaDownload implements ShouldQueue
     }
 
     /**
-     * Mide los bytes descargados actualmente (archivo temporal .part o final) en temp_downloads/.
+     * Mide los bytes descargados actualmente (archivo temporal .part o final) en el directorio de descargas.
      */
-    private function measureTempDownloadBytes(string $workingDir, string $safeTitleId): int
+    private function measureTempDownloadBytes(string $safeTitleId): int
     {
-        $tempDir = $workingDir . DIRECTORY_SEPARATOR . 'temp_downloads';
+        $tempDir = rtrim($this->downloadDir, '/\\');
         if (!File::isDirectory($tempDir)) {
             return 0;
         }
@@ -346,11 +350,11 @@ class ProcessMediaDownload implements ShouldQueue
     }
 
     /**
-     * Busca el archivo final descargado por downloader.py dentro de temp_downloads/.
+     * Busca el archivo final descargado por downloader.py dentro del directorio de descargas.
      */
-    private function findDownloadedFile(string $workingDir, string $safeTitleId): ?string
+    private function findDownloadedFile(string $safeTitleId): ?string
     {
-        $tempDir = $workingDir . DIRECTORY_SEPARATOR . 'temp_downloads';
+        $tempDir = rtrim($this->downloadDir, '/\\');
         $extensions = ['mp4', 'mkv', 'webm', 'mov', 'ts', 'avi', 'bin'];
 
         // Si el titleId ya trae extensión soportada
