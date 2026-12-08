@@ -47,11 +47,11 @@ def download_with_ytdlp(url: str, title_id: str, output_dir: Path = TEMP_DOWNLOA
     
     # Construir el comando yt-dlp simplificado
     command = [
-        "yt-dlp",
+        "/home/server01/.local/bin/yt-dlp",
         "--newline",
-        "--no-check-certificates",
+        "--no-check-certificate",
         "--restrict-filenames",
-        "--output", str(output_dir / "%(id)s.%(ext)s"),
+        "-o", str(output_dir / "%(id)s.%(ext)s"),
         url
     ]
     
