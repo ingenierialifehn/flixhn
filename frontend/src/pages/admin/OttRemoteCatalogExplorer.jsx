@@ -393,10 +393,126 @@ export default function OttRemoteCatalogExplorer({
     return /\/search(?:\?|\/|$)|[?&]q=|[?&]k=/i.test(trimmed);
   }, []);
 
+  // Timers de sondeo por título para verificar /api/download.php mientras yt-dlp descarga en segundo plano
+  const workerPollTimersRef = useRef({});
+
+  const stopWorkerPolling = useCallback((key) => {
+    if (workerPollTimersRef.current[key]) {
+      clearInterval(workerPollTimersRef.current[key]);
+      delete workerPollTimersRef.current[key];
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      Object.values(workerPollTimersRef.current).forEach((timerId) => clearInterval(timerId));
+      workerPollTimersRef.current = {};
+    };
+  }, []);
+
+  const sanitizeTitleKey = useCallback((titleStr) => {
+    return String(titleStr || '')
+      .trim()
+      .replace(/[^A-Za-z0-9_-]/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .toLowerCase();
+  }, []);
+
   /**
-   * Inicia la descarga en el motor FlixGrab / ProcessMediaDownload llamando a POST /api/download/request
-   * con el title_id interno de BD, la URL oficial de la plataforma (ej: https://www.netflix.com/title/...)
-   * y los metadatos del resultado de OTTSync.
+   * Consulta periódicamente GET /api/download.php?title=... para detectar cuando el .mp4
+   * final ya existe en /var/www/html/storage/media/ y cambiar el estado a "Disponible".
+   */
+  const startWorkerPolling = useCallback(
+    (item) => {
+      if (!item?.title) return;
+      const pollKey = sanitizeTitleKey(item.title) || String(item.id || item.title);
+      stopWorkerPolling(pollKey);
+
+      const checkOnce = async () => {
+        try {
+          const res = await api.get('/download.php', {
+            params: { title: item.title },
+          });
+          const info = res?.data;
+          if (!info) return;
+
+          if (info.available || info.status === 'available' || info.exists) {
+            stopWorkerPolling(pollKey);
+            setResults((prev) =>
+              prev.map((r) =>
+                r.id === item.id || r.title === item.title
+                  ? {
+                      ...r,
+                      is_already_downloaded: true,
+                      is_downloading: false,
+                      is_in_queue: false,
+                      download_status: 'AVAILABLE',
+                      progress: 100,
+                      localFilePath: info.path || r.localFilePath,
+                      filePath: info.path || r.filePath,
+                      file_path: info.path || r.file_path,
+                      mediaUrl: info.media_url || r.mediaUrl,
+                    }
+                  : r
+              )
+            );
+            if (showToast) {
+              showToast(
+                'success',
+                `"${item.title}" completado y disponible en ${info.path || '/var/www/html/storage/media/'}.`,
+                'Disponible'
+              );
+            }
+            notifyCatalogUpdated({ action: 'download_completed', title: item.title, path: info.path });
+          } else if (info.downloading || info.status === 'downloading') {
+            setResults((prev) =>
+              prev.map((r) =>
+                r.id === item.id || r.title === item.title
+                  ? {
+                      ...r,
+                      is_downloading: true,
+                      is_in_queue: false,
+                      is_already_downloaded: false,
+                      download_status: 'DOWNLOADING',
+                      progress: typeof info.progress === 'number' ? info.progress : (r.progress || 0),
+                    }
+                  : r
+              )
+            );
+          } else if (info.status === 'error') {
+            stopWorkerPolling(pollKey);
+            setResults((prev) =>
+              prev.map((r) =>
+                r.id === item.id || r.title === item.title
+                  ? {
+                      ...r,
+                      is_downloading: false,
+                      is_in_queue: false,
+                      download_status: 'ERROR',
+                    }
+                  : r
+              )
+            );
+            if (showToast) {
+              showToast('error', info.message || `Error descargando "${item.title}".`, 'Error de descarga');
+            }
+          }
+        } catch {
+          // Reintentar silenciosamente en el siguiente intervalo
+        }
+      };
+
+      workerPollTimersRef.current[pollKey] = setInterval(checkOnce, 3000);
+    },
+    [sanitizeTitleKey, stopWorkerPolling, showToast]
+  );
+
+  /**
+   * Al hacer clic en "Descargar" en la interfaz FlixGrab:
+   * 1. Envía POST /api/download.php con { title, stream_url } (enlace HLS .m3u8 de OTTSync).
+   * 2. Muestra "Descargando..." mientras yt-dlp descarga y une el video a .mp4 en segundo plano.
+   * 3. Verifica periódicamente si el archivo ya existe en el servidor y cambia el estado a "Disponible".
    */
   const startFlixGrabDownload = useCallback(
     async (item, explicitUrl = null, explicitTitleId = null) => {
@@ -414,7 +530,15 @@ export default function OttRemoteCatalogExplorer({
       setSubmittingTitles((prev) => ({ ...prev, [submitKey]: true }));
 
       try {
-        let resolvedUrl = (explicitUrl || item.web_url || '').trim();
+        let resolvedUrl = (
+          explicitUrl ||
+          item.stream_url ||
+          item.hls_url ||
+          item.m3u8_url ||
+          item.download_url ||
+          item.web_url ||
+          ''
+        ).trim();
         let resolvedTitleId =
           Number.isInteger(Number(explicitTitleId)) && Number(explicitTitleId) > 0
             ? Number(explicitTitleId)
@@ -422,105 +546,97 @@ export default function OttRemoteCatalogExplorer({
               ? Number(item.title_id)
               : null;
 
-        // 1. Si falta la URL directa (la misma que muestra el modal) o el title_id interno en BD, resolverlos vía extract-access
-        if (!resolvedTitleId || isGenericOttSearchUrl(resolvedUrl)) {
-          const accessRes = await api.post('/admin/ott-providers/extract-access', {
-            title_id: resolvedTitleId,
-            title: item.title,
-            original_title: item.original_title || item.title,
-            provider: assignedProvider,
-            platform: item.platform || assignedProvider,
-            media_type: normalizedMediaType,
-            web_url: resolvedUrl || null,
-            app_url: item.app_url || null,
-            poster_url: item.poster_url || item.poster || null,
-            backdrop_url: item.backdrop_url || item.poster_url || item.poster || null,
-            overview: item.overview || item.description || '',
-            year: item.year || item.release_year || null,
-            genre: item.genre || 'Streaming',
-            ensure_title: true,
-          });
+        // 1. Si falta la URL del stream (o es una URL genérica de búsqueda), intentar extraerla vía extract-access
+        if (!resolvedUrl || isGenericOttSearchUrl(resolvedUrl)) {
+          try {
+            const accessRes = await api.post('/admin/ott-providers/extract-access', {
+              title_id: resolvedTitleId,
+              title: item.title,
+              original_title: item.original_title || item.title,
+              provider: assignedProvider,
+              platform: item.platform || assignedProvider,
+              media_type: normalizedMediaType,
+              web_url: resolvedUrl || null,
+              app_url: item.app_url || null,
+              poster_url: item.poster_url || item.poster || null,
+              backdrop_url: item.backdrop_url || item.poster_url || item.poster || null,
+              overview: item.overview || item.description || '',
+              year: item.year || item.release_year || null,
+              genre: item.genre || 'Streaming',
+              ensure_title: true,
+            });
 
-          if (accessRes?.data?.url) {
-            resolvedUrl = String(accessRes.data.url).trim();
-          }
-          if (accessRes?.data?.title_id) {
-            resolvedTitleId = Number(accessRes.data.title_id);
+            if (accessRes?.data?.stream_url || accessRes?.data?.url) {
+              resolvedUrl = String(accessRes.data.stream_url || accessRes.data.url).trim();
+            }
+            if (accessRes?.data?.title_id) {
+              resolvedTitleId = Number(accessRes.data.title_id);
+            }
+          } catch {
+            // Continuar si ya teníamos una URL o informar abajo si sigue vacía
           }
         }
 
         if (!resolvedUrl) {
-          throw new Error('No se pudo obtener una URL de descarga válida para este título.');
+          throw new Error('No se encontró un enlace HLS (stream_url) válido para descargar este título.');
         }
 
-        // 2. Llamar al endpoint oficial POST /api/download/request del motor de descargas
-        const downloadRes = await api.post('/download/request', {
-          title_id: resolvedTitleId,
-          download_url: resolvedUrl,
-          source_url: resolvedUrl,
-          content_id: resolvedTitleId ? String(resolvedTitleId) : String(item.unique_id || item.id || ''),
+        // 2. Enviar petición POST a api/download.php con title y stream_url
+        const downloadRes = await api.post('/download.php', {
           title: item.title,
-          original_title: item.original_title || item.title,
-          provider: assignedProvider,
-          media_type: normalizedMediaType,
-          type: normalizedMediaType,
-          poster_url: item.poster_url || item.poster || null,
-          backdrop_url: item.backdrop_url || item.poster_url || item.poster || null,
-          overview: item.overview || item.description || '',
-          year: item.year || item.release_year || null,
-          genre: item.genre || 'Streaming',
-          quality: item.quality || '1080p',
-          priority: 3,
+          stream_url: resolvedUrl,
         });
 
         const data = downloadRes?.data || {};
-        if (!data.success) {
-          throw new Error(data.message || 'No se pudo encolar la descarga en el servidor.');
+        if (data.status === 'error') {
+          throw new Error(data.message || 'No se pudo iniciar la descarga en el servidor.');
         }
 
-        const job = data.job || {};
-        const finalTitleId = data.title_id || job.title_id || resolvedTitleId;
-        const jobStatus = String(data.status || job.status || 'QUEUED').toUpperCase();
-        const isActiveDownloading = jobStatus === 'DOWNLOADING' || jobStatus === 'PROCESSING';
+        const isAlreadyAvailable = Boolean(data.available || data.state === 'available');
+        const outputPath = data.path || `/var/www/html/storage/media/${sanitizeTitleKey(item.title)}.mp4`;
 
-        // 3. Actualizar la tarjeta en la grilla inmediatamente
+        // 3. Actualizar la tarjeta en la grilla inmediatamente ("Descargando..." o "Disponible")
         setResults((prev) =>
           prev.map((r) =>
             r.id === item.id || r.title === item.title
               ? {
                   ...r,
-                  title_id: finalTitleId || r.title_id,
+                  title_id: resolvedTitleId || r.title_id,
+                  stream_url: resolvedUrl,
                   web_url: resolvedUrl,
-                  download_job_id: job.id || data.download_job_id || r.download_job_id,
-                  download_status: jobStatus,
-                  is_in_queue: !isActiveDownloading && jobStatus !== 'READY',
-                  is_downloading: isActiveDownloading,
-                  is_already_downloaded: jobStatus === 'READY',
-                  progress: Number(data.progress ?? job.progress ?? 0),
+                  localFilePath: outputPath,
+                  filePath: outputPath,
+                  file_path: outputPath,
+                  mediaUrl: data.media_url || r.mediaUrl,
+                  download_status: isAlreadyAvailable ? 'AVAILABLE' : 'DOWNLOADING',
+                  is_in_queue: false,
+                  is_downloading: !isAlreadyAvailable,
+                  is_already_downloaded: isAlreadyAvailable,
+                  progress: isAlreadyAvailable ? 100 : Number(data.progress ?? 0),
                 }
               : r
           )
         );
 
+        // Si está descargando en segundo plano, iniciar sondeo hasta confirmar archivo .mp4
+        if (!isAlreadyAvailable) {
+          startWorkerPolling(item);
+        }
+
         // Notificar a la cola local si el componente padre está suscrito
-        if (onTaskCreated && job.id) {
+        if (onTaskCreated) {
           onTaskCreated({
-            id: job.id,
-            title_id: finalTitleId,
-            title: job.title || item.title,
-            provider: job.provider || assignedProvider,
+            id: `ytdlp_${sanitizeTitleKey(item.title)}`,
+            title_id: resolvedTitleId,
+            title: item.title,
+            provider: assignedProvider,
             media_type: normalizedMediaType,
             poster_url: item.poster_url || item.poster,
-            quality: job.quality || '1080p',
-            status:
-              jobStatus === 'READY'
-                ? 'completed'
-                : isActiveDownloading
-                  ? 'downloading'
-                  : 'pending',
-            progress: Number(job.progress || 0),
-            download_speed: job.download_speed || 'En cola...',
-            file_path: job.hls_path || job.storage_path || '',
+            quality: item.quality || '1080p',
+            status: isAlreadyAvailable ? 'completed' : 'downloading',
+            progress: isAlreadyAvailable ? 100 : Number(data.progress || 0),
+            download_speed: isAlreadyAvailable ? 'Disponible' : 'yt-dlp (HLS → MP4)',
+            file_path: outputPath,
             download_url: resolvedUrl,
           });
         }
@@ -530,12 +646,14 @@ export default function OttRemoteCatalogExplorer({
           handleCloseAccessModal();
         }
 
-        // 4. Notificación clara de 'Descarga encolada' con acceso directo al estado de descargas
+        // 4. Notificación clara al usuario
         if (showToast) {
           showToast(
             'success',
-            `"${item.title}" (ID #${finalTitleId || 'N/A'}) enviada al motor FlixGrab desde ${resolvedUrl}.`,
-            'Descarga encolada',
+            isAlreadyAvailable
+              ? `"${item.title}" ya está disponible en ${outputPath}.`
+              : `"${item.title}" descargándose en segundo plano hacia ${outputPath}.`,
+            isAlreadyAvailable ? 'Disponible' : 'Descargando...',
             onNavigateToDownloads
               ? {
                   actionLabel: 'Ver estado de descargas →',
@@ -548,10 +666,10 @@ export default function OttRemoteCatalogExplorer({
         const errMsg =
           err?.response?.data?.message ||
           err?.message ||
-          `No se pudo encolar la descarga para "${item.title}".`;
+          `No se pudo iniciar la descarga para "${item.title}".`;
         console.error('[FlixGrab] Error en startFlixGrabDownload:', err);
         if (showToast) {
-          showToast('error', errMsg, 'Error al encolar descarga');
+          showToast('error', errMsg, 'Error al iniciar descarga');
         }
       } finally {
         setSubmittingTitles((prev) => {
@@ -565,6 +683,8 @@ export default function OttRemoteCatalogExplorer({
       submittingTitles,
       resolveTargetProvider,
       isGenericOttSearchUrl,
+      sanitizeTitleKey,
+      startWorkerPolling,
       onTaskCreated,
       accessModalItem,
       handleCloseAccessModal,
@@ -582,7 +702,7 @@ export default function OttRemoteCatalogExplorer({
     const uniqueId = item.unique_id || item.id || `ott_${Date.now()}`;
     const slug = (item.title || 'media').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
     const dynamicFilePath = item.localFilePath || item.filePath || item.local_file_path || item.file_path || `/var/www/html/storage/media/${assignedProvider}/${uniqueId}/${slug}.mp4`;
-    const streamUrl = `/api/media/stream?path=${encodeURIComponent(dynamicFilePath)}&title=${encodeURIComponent(item.title || 'FlixHN')}`;
+    const streamUrl = item.mediaUrl || `/api/media/stream?path=${encodeURIComponent(dynamicFilePath)}&title=${encodeURIComponent(item.title || 'FlixHN')}`;
 
     console.log('[FlixGrab] Clic en reproducir para:', dynamicFilePath, { item });
 
@@ -644,7 +764,53 @@ export default function OttRemoteCatalogExplorer({
         }
 
         if (data && data.length > 0) {
-          setResults(data);
+          // Cruzar con archivos .mp4 ya disponibles o en descarga en /var/www/html/storage/media/
+          let enriched = data;
+          try {
+            const listRes = await api.get('/download.php', { params: { action: 'list' } });
+            const workerItems = Array.isArray(listRes?.data?.items) ? listRes.data.items : [];
+            if (workerItems.length > 0) {
+              const byKey = new Map();
+              workerItems.forEach((wi) => {
+                if (wi?.safe_title) byKey.set(String(wi.safe_title).toLowerCase(), wi);
+                if (wi?.title) byKey.set(sanitizeTitleKey(wi.title), wi);
+              });
+
+              enriched = data.map((entry) => {
+                const match = byKey.get(sanitizeTitleKey(entry.title));
+                if (!match) return entry;
+                if (match.available || match.status === 'available') {
+                  return {
+                    ...entry,
+                    is_already_downloaded: true,
+                    is_downloading: false,
+                    is_in_queue: false,
+                    download_status: 'AVAILABLE',
+                    progress: 100,
+                    localFilePath: match.path || entry.localFilePath,
+                    filePath: match.path || entry.filePath,
+                    file_path: match.path || entry.file_path,
+                    mediaUrl: match.media_url || entry.mediaUrl,
+                  };
+                }
+                if (match.downloading || match.status === 'downloading') {
+                  startWorkerPolling(entry);
+                  return {
+                    ...entry,
+                    is_downloading: true,
+                    is_in_queue: false,
+                    is_already_downloaded: false,
+                    download_status: 'DOWNLOADING',
+                    progress: typeof match.progress === 'number' ? match.progress : 0,
+                  };
+                }
+                return entry;
+              });
+            }
+          } catch {
+            // Si /api/download.php no responde en entorno local, mostrar resultados normalmente
+          }
+          setResults(enriched);
         } else {
           setResults([]);
         }
@@ -656,7 +822,7 @@ export default function OttRemoteCatalogExplorer({
         setLoading(false);
       }
     },
-    [selectedProvider]
+    [selectedProvider, sanitizeTitleKey, startWorkerPolling]
   );
 
   // Búsqueda en tiempo real con debounce
@@ -1134,7 +1300,7 @@ export default function OttRemoteCatalogExplorer({
                 {/* Botón de Acción Principal Semántico según Estado */}
                 <div className="mt-3 pt-2 border-t border-zinc-800/80 space-y-1.5">
                   {isCompleted ? (
-                    // Estado 1: Verde brillante con check "✓ En Catálogo" + "▶ Reproducción Local On-Net"
+                    // Estado 1: Verde brillante con check "✓ Disponible" + "▶ Reproducción Local On-Net"
                     <div className="space-y-1.5">
                       <button
                         type="button"
@@ -1144,10 +1310,10 @@ export default function OttRemoteCatalogExplorer({
                           handleOpenPlayer({ ...item, filePath: filePath, localFilePath: filePath, file_path: filePath });
                         }}
                         className="flex items-center justify-center gap-1.5 w-full py-1.5 px-2 rounded-lg text-xs font-bold bg-emerald-600/25 hover:bg-emerald-600/35 text-emerald-300 border border-emerald-500/40 transition-all shadow-sm active:scale-95 cursor-pointer"
-                        title="Título disponible en catálogo On-Net. Haz clic para reproducir."
+                        title="Video descargado y disponible en el servidor. Haz clic para reproducir."
                       >
                         <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                        <span className="truncate">✓ En Catálogo</span>
+                        <span className="truncate">✓ Disponible</span>
                       </button>
                       <button
                         type="button"
@@ -1164,21 +1330,23 @@ export default function OttRemoteCatalogExplorer({
                       </button>
                     </div>
                   ) : isDownloading ? (
-                    // Estado 2: Descargando con barra en tiempo real con decimales
+                    // Estado 2: Descargando... con indicador y barra en tiempo real
                     <div className="w-full space-y-1 p-1 bg-zinc-950/70 rounded-lg border border-zinc-800/60">
                       <div className="flex items-center justify-between text-[11px] font-mono px-1">
                         <span className="text-sky-400 font-bold flex items-center gap-1">
                           <RefreshCw className="w-3 h-3 animate-spin text-sky-400" />
-                          Descargando
+                          Descargando...
                         </span>
                         <span className="text-white font-black">
-                          {typeof progressVal === 'number' ? progressVal.toFixed(1) : progressVal}%
+                          {typeof progressVal === 'number' && progressVal > 0 ? `${progressVal.toFixed(1)}%` : '...'}
                         </span>
                       </div>
                       <div className="w-full bg-zinc-800 rounded-full h-1.5 overflow-hidden">
                         <div
-                          className="bg-gradient-to-r from-sky-500 to-emerald-400 h-full rounded-full transition-all duration-300"
-                          style={{ width: `${Math.min(100, Math.max(8, Number(progressVal) || 15))}%` }}
+                          className={`bg-gradient-to-r from-sky-500 to-emerald-400 h-full rounded-full transition-all duration-300 ${
+                            Number(progressVal) <= 0 ? 'animate-pulse' : ''
+                          }`}
+                          style={{ width: `${Math.min(100, Math.max(15, Number(progressVal) || 25))}%` }}
                         />
                       </div>
                     </div>
@@ -1198,24 +1366,24 @@ export default function OttRemoteCatalogExplorer({
                       <span className="truncate">En Cola FlixGrab...</span>
                     </button>
                   ) : (
-                    // Estado 4: Botón Naranja/Rojo "+ FlixGrab / Descargar" conectado a POST /api/download/request + acceso rápido al modal de URL/credenciales
+                    // Estado 4: Botón Naranja/Rojo "Descargar" conectado a POST /api/download.php + acceso rápido al modal de URL/credenciales
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         disabled={Boolean(submittingTitles[String(item.id || item.unique_id || item.title)])}
                         onClick={() => startFlixGrabDownload(item)}
                         className="flex items-center justify-center gap-1.5 flex-1 min-w-0 py-2 px-2.5 rounded-lg text-xs font-bold transition-all shadow-md shadow-red-950/40 bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 text-white active:scale-95 disabled:opacity-60 disabled:cursor-wait cursor-pointer"
-                        title="Encolar descarga completa en FlixGrab (POST /api/download/request)"
+                        title="Descargar video completo (.mp4) vía POST /api/download.php"
                       >
                         {submittingTitles[String(item.id || item.unique_id || item.title)] ? (
                           <>
                             <RefreshCw className="w-3.5 h-3.5 text-white animate-spin shrink-0" />
-                            <span className="truncate">Encolando...</span>
+                            <span className="truncate">Descargando...</span>
                           </>
                         ) : (
                           <>
                             <DownloadCloud className="w-3.5 h-3.5 text-white shrink-0" />
-                            <span className="truncate">+ FlixGrab / Descargar</span>
+                            <span className="truncate">Descargar</span>
                           </>
                         )}
                       </button>

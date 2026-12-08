@@ -27,6 +27,7 @@ import {
 
 export default function FlixGrabAdmin() {
   const [jobs, setJobs] = useState([]);
+  const [hlsDownloads, setHlsDownloads] = useState([]);
   const [metrics, setMetrics] = useState({
     active_tasks: 0,
     completed_tasks: 0,
@@ -64,16 +65,24 @@ export default function FlixGrabAdmin() {
     }, 4500);
   }, []);
 
-  // Carga de trabajos y telemetría de disco
+  // Carga de trabajos, archivos HLS -> MP4 del worker y telemetría de disco
   const fetchJobs = useCallback(async (silent = false) => {
     if (!silent) setRefreshing(true);
     try {
-      const res = await api.get('/admin/flixgrab/jobs');
-      if (res.data?.success) {
-        setJobs(res.data.jobs || []);
-        if (res.data.metrics) {
-          setMetrics(res.data.metrics);
+      const [jobsRes, workerRes] = await Promise.allSettled([
+        api.get('/admin/flixgrab/jobs'),
+        api.get('/download.php', { params: { action: 'list' } }),
+      ]);
+
+      if (jobsRes.status === 'fulfilled' && jobsRes.value.data?.success) {
+        setJobs(jobsRes.value.data.jobs || []);
+        if (jobsRes.value.data.metrics) {
+          setMetrics(jobsRes.value.data.metrics);
         }
+      }
+
+      if (workerRes.status === 'fulfilled' && Array.isArray(workerRes.value.data?.items)) {
+        setHlsDownloads(workerRes.value.data.items);
       }
     } catch (err) {
       console.warn('Error cargando trabajos de FlixGrab:', err);
@@ -153,21 +162,31 @@ export default function FlixGrabAdmin() {
     }
   };
 
-  // Enviar nueva solicitud manual
+  // Enviar nueva solicitud manual (HLS .m3u8 -> .mp4 vía POST /api/download.php)
   const handleCreateJob = async (e) => {
     e.preventDefault();
-    if (!newUrl.trim()) return;
+    const cleanUrl = newUrl.trim();
+    const cleanTitle = newTitle.trim();
+    if (!cleanUrl || !cleanTitle) {
+      showToast('error', 'Debes ingresar el título y el enlace HLS (.m3u8) o stream_url.');
+      return;
+    }
+
     setSubmitting(true);
     try {
-      const res = await api.post('/download/request', {
-        source_url: newUrl.trim(),
-        title: newTitle.trim() || undefined,
-        priority: parseInt(newPriority, 10),
-        quality: newQuality,
-        provider: 'flixgrab',
+      const res = await api.post('/download.php', {
+        title: cleanTitle,
+        stream_url: cleanUrl,
       });
-      if (res.data?.success) {
-        showToast('success', res.data.message || 'Descarga solicitada correctamente.');
+
+      if (res.data?.status === 'success') {
+        const isAvailable = Boolean(res.data?.available || res.data?.state === 'available');
+        showToast(
+          'success',
+          isAvailable
+            ? `"${cleanTitle}" ya está disponible en ${res.data.path}.`
+            : `Descarga de "${cleanTitle}" iniciada en segundo plano (${res.data.path}).`
+        );
         setNewUrl('');
         setNewTitle('');
         setShowAddModal(false);
@@ -176,7 +195,7 @@ export default function FlixGrabAdmin() {
         showToast('error', res.data?.message || 'Error al solicitar descarga.');
       }
     } catch (err) {
-      showToast('error', err.response?.data?.message || 'Error al conectar con FlixGrab.');
+      showToast('error', err.response?.data?.message || 'Error al conectar con /api/download.php.');
     } finally {
       setSubmitting(false);
     }
@@ -369,6 +388,107 @@ export default function FlixGrabAdmin() {
           ))}
         </div>
       </div>
+
+      {/* Descargas directas HLS (.m3u8) -> MP4 vía /api/download.php (yt-dlp + ffmpeg) */}
+      {hlsDownloads.length > 0 && (
+        <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl overflow-hidden shadow-xl">
+          <div className="px-4 py-3 border-b border-zinc-800 bg-zinc-950/70 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Film className="w-4 h-4 text-[#E50914]" />
+              <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-200">
+                Descargas HLS → MP4 (/var/www/html/storage/media/)
+              </h2>
+            </div>
+            <span className="text-[11px] font-mono text-zinc-400">
+              {hlsDownloads.filter((d) => d.available).length} disponibles / {hlsDownloads.length} total
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-zinc-800 bg-zinc-950/40 text-zinc-400 uppercase tracking-wider font-semibold">
+                  <th className="py-2.5 px-4">Título / Archivo</th>
+                  <th className="py-2.5 px-4">Estado</th>
+                  <th className="py-2.5 px-4">Progreso</th>
+                  <th className="py-2.5 px-4 text-right">Reproducir</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/60">
+                {hlsDownloads.map((dl) => {
+                  const isAvailable = Boolean(dl.available || dl.status === 'available');
+                  const isDownloading = Boolean(dl.downloading || dl.status === 'downloading');
+                  const isError = dl.status === 'error';
+                  const pct = isAvailable ? 100 : Number(dl.progress || 0);
+
+                  return (
+                    <tr key={dl.safe_title || dl.filename} className="hover:bg-zinc-800/30 transition-colors">
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-white truncate max-w-sm" title={dl.title}>
+                          {dl.title}
+                        </div>
+                        <div className="text-[10px] font-mono text-zinc-500 truncate max-w-sm" title={dl.path}>
+                          {dl.path}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider ${
+                            isAvailable
+                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
+                              : isDownloading
+                                ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40 animate-pulse'
+                                : isError
+                                  ? 'bg-red-500/20 text-red-400 border border-red-500/40'
+                                  : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
+                          }`}
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full bg-current" />
+                          {isAvailable ? 'Disponible' : isDownloading ? 'Descargando...' : isError ? 'Error' : dl.status}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 min-w-[140px]">
+                        <div className="flex items-center justify-between text-[11px] font-mono mb-1">
+                          <span className="text-white font-bold">
+                            {isAvailable ? '100%' : pct > 0 ? `${pct.toFixed(1)}%` : isDownloading ? 'En curso...' : '0%'}
+                          </span>
+                          <span className="text-zinc-500">
+                            {dl.download_speed || (dl.size_bytes > 0 ? `${(dl.size_bytes / (1024 * 1024)).toFixed(1)} MB` : '')}
+                          </span>
+                        </div>
+                        <div className="w-full bg-zinc-800 h-1.5 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              isAvailable ? 'bg-emerald-500' : isError ? 'bg-red-600' : 'bg-[#E50914]'
+                            } ${isDownloading && pct <= 0 ? 'animate-pulse' : ''}`}
+                            style={{ width: `${isAvailable ? 100 : Math.max(pct, isDownloading ? 25 : 0)}%` }}
+                          />
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        {isAvailable && dl.media_url ? (
+                          <a
+                            href={dl.media_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 text-[11px] font-bold transition-colors"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>Ver MP4</span>
+                          </a>
+                        ) : (
+                          <span className="text-[11px] text-zinc-500">
+                            {isError ? (dl.message || 'Error') : 'En segundo plano'}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Tabla de Trabajos */}
       <div className="bg-zinc-900/60 border border-zinc-800 rounded-2xl overflow-hidden shadow-xl">
@@ -570,21 +690,22 @@ export default function FlixGrabAdmin() {
 
             <form onSubmit={handleCreateJob} className="space-y-4 text-xs">
               <div>
-                <label className="block text-zinc-300 font-semibold mb-1">URL de Origen Autorizada *</label>
+                <label className="block text-zinc-300 font-semibold mb-1">Enlace HLS (.m3u8) de OTTSync *</label>
                 <input
                   type="url"
                   required
                   value={newUrl}
                   onChange={(e) => setNewUrl(e.target.value)}
-                  placeholder="https://archive.org/download/.../movie.mp4"
+                  placeholder="https://servidor-ottsync.../playlist.m3u8"
                   className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2.5 text-white focus:outline-none focus:border-red-500 font-mono text-xs"
                 />
               </div>
 
               <div>
-                <label className="block text-zinc-300 font-semibold mb-1">Título de la Película / Serie</label>
+                <label className="block text-zinc-300 font-semibold mb-1">Título de la Película / Serie *</label>
                 <input
                   type="text"
+                  required
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   placeholder="Ej: Big Buck Bunny (2008)"

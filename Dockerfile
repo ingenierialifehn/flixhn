@@ -22,6 +22,9 @@ RUN apk add --no-cache \
     nginx \
     supervisor \
     curl \
+    ffmpeg \
+    python3 \
+    yt-dlp \
     libpng-dev \
     libxml2-dev \
     libzip-dev \
@@ -58,7 +61,9 @@ RUN composer dump-autoload --optimize --no-dev
 COPY --from=frontend-builder /app/frontend/dist ./public
 
 # Permisos de almacenamiento y caché de Laravel
-RUN chown -R www-data:www-data /var/www/html/storage /var/www/html/bootstrap/cache \
+RUN mkdir -p /var/www/html/storage/media \
+    && chown -R www-data:www-data /var/www/html/storage /var/www/html/bootstrap/cache \
+    && chmod -R 755 /var/www/html/storage/media \
     && chmod -R 775 /var/www/html/storage /var/www/html/bootstrap/cache
 
 # Copiar configuraciones de Nginx, Supervisor y Script de Entrada

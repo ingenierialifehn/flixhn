@@ -32,8 +32,10 @@ $RemoteCommands = @(
     # 2. Tareas de Backend (Laravel)
     "mkdir -p /home/server01/MediaImporter && chmod 777 /home/server01/MediaImporter 2>/dev/null || true",
     "chmod 666 /home/server01/MediaImporter/datos.json 2>/dev/null || true",
-    "docker exec -u root flixhn_backend chmod -R 777 storage bootstrap/cache",
-    "docker exec -u root flixhn_backend chown -R www-data:www-data storage bootstrap/cache",
+    "docker exec -u root flixhn_backend mkdir -p /var/www/html/storage/media",
+    "docker exec -u root flixhn_backend chmod -R 775 storage bootstrap/cache",
+    "docker exec -u root flixhn_backend chown -R www-data:www-data storage bootstrap/cache /var/www/html/storage/media",
+    "docker exec -u root flixhn_backend chmod -R 755 /var/www/html/storage/media",
     "docker exec flixhn_backend php artisan storage:link 2>/dev/null || true",
     "docker exec flixhn_backend php artisan migrate --force",
     "docker exec flixhn_backend php artisan view:clear",

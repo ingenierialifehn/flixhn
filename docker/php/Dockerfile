@@ -27,9 +27,11 @@ RUN install-php-extensions \
 
 COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
 
-RUN mkdir -p /var/www/html/storage /mnt/media_library \
+RUN mkdir -p /var/www/html/storage/media /mnt/media_library \
     && ln -sfn /var/www/html/storage /storage \
-    && chmod -R 777 /var/www/html/storage \
+    && chown -R www-data:www-data /var/www/html/storage/media \
+    && chmod -R 755 /var/www/html/storage/media \
+    && chmod -R 775 /var/www/html/storage \
     && chmod 775 /mnt/media_library
 
 WORKDIR /var/www/backend
