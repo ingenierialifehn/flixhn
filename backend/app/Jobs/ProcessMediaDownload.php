@@ -147,6 +147,10 @@ class ProcessMediaDownload implements ShouldQueue
                 );
             }
 
+            Log::info("DEBUG_START: Buscando en " . $this->downloadDir);
+            $files = glob($this->downloadDir . "/*");
+            Log::info("DEBUG_FILES: " . json_encode($files));
+
             // Verificar que el archivo descargado exista en el directorio de descargas
             $downloadedFile = $this->findDownloadedFile($safeTitleId);
             if ($downloadedFile === null || !File::exists($downloadedFile) || File::size($downloadedFile) === 0) {
