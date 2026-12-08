@@ -35,9 +35,9 @@ class ProcessMediaDownload implements ShouldQueue
      */
     public int $backoff = 60;
 
-    private const POLL_INTERVAL_SECONDS = 2;
-    private const DOWNLOAD_MAX_WAIT_SECONDS = 3600;
     private const CONVERSION_TIMEOUT_SECONDS = 3600;
+    private const YT_DLP_BINARY = '/home/server01/yt-dlp-bin';
+    private const YT_DLP_COOKIES = '/home/server01/cookies.txt';
 
     private string $downloadDir = '/var/www/temp_downloads';
 
@@ -57,9 +57,10 @@ class ProcessMediaDownload implements ShouldQueue
     /**
      * Ejecuta el flujo completo:
      * 1) Registrar/actualizar DownloadJob en estado DOWNLOADING.
-     * 2) Descargar video en segundo plano con downloader.py usando Process::start().
-     * 3) Convertir MP4 a HLS con converter.py en media/movies/<titleId>/.
-     * 4) Actualizar DownloadJob a READY guardando local_path y hls_path.
+     * 2) Descargar video directamente con el binario yt-dlp hacia /var/www/temp_downloads/video_<titleId>.mp4.
+     * 3) Verificar que el archivo descargado exista y no esté vacío.
+     * 4) Convertir MP4 a HLS con converter.py en media/movies/<titleId>/.
+     * 5) Actualizar DownloadJob a READY guardando local_path y hls_path.
      */
     public function handle(): void
     {
@@ -67,6 +68,7 @@ class ProcessMediaDownload implements ShouldQueue
         $safeTitleId = $this->sanitizeTitleId((string) $this->titleId);
         $workingDir = $this->resolveWorkingDirectory();
         $pythonBin = $this->resolvePythonBinary($workingDir);
+        $outputFile = rtrim($this->downloadDir, '/\\') . "/video_{$safeTitleId}.mp4";
 
         // 1. Buscar o crear el registro DownloadJob con estado DOWNLOADING
         $title = Title::find($titleIdInt);
@@ -91,97 +93,92 @@ class ProcessMediaDownload implements ShouldQueue
             ]
         );
 
-        Log::info('ProcessMediaDownload: Iniciando descarga y conversión multimedia.', [
+        Log::info('ProcessMediaDownload: Iniciando descarga con yt-dlp y conversión multimedia.', [
             'download_job_id' => $downloadJob->id,
             'title_id' => $titleIdInt,
             'url' => $this->url,
+            'yt_dlp_binary' => self::YT_DLP_BINARY,
+            'output_file' => $outputFile,
             'working_dir' => $workingDir,
             'python' => $pythonBin,
         ]);
 
         try {
-            // 2. Verificar existencia de scripts Python
-            $downloaderScript = $workingDir . DIRECTORY_SEPARATOR . 'downloader.py';
-            $converterScript = $workingDir . DIRECTORY_SEPARATOR . 'converter.py';
-
-            if (!File::exists($downloaderScript)) {
-                throw new RuntimeException("No se encontró el script downloader.py en: {$workingDir}");
+            // 2. Verificar binario yt-dlp, archivo de cookies, directorio de descargas y converter.py
+            if (!File::exists(self::YT_DLP_BINARY)) {
+                throw new RuntimeException('No se encontró el binario yt-dlp en: ' . self::YT_DLP_BINARY);
             }
+
+            if (!File::exists(self::YT_DLP_COOKIES)) {
+                throw new RuntimeException('No se encontró el archivo de cookies en: ' . self::YT_DLP_COOKIES);
+            }
+
+            $converterScript = $workingDir . DIRECTORY_SEPARATOR . 'converter.py';
             if (!File::exists($converterScript)) {
                 throw new RuntimeException("No se encontró el script converter.py en: {$workingDir}");
             }
 
-            // 3. Ejecutar python downloader.py <url> <titleId> en segundo plano con Process::start()
-            $downloadProcess = Process::path($workingDir)
-                ->timeout(self::DOWNLOAD_MAX_WAIT_SECONDS)
-                ->start([$pythonBin, 'downloader.py', $this->url, (string) $this->titleId]);
-
-            // 4. Esperar a que termine la descarga monitoreando el directorio de descargas
-            $startedAt = time();
-            $lastReportedBytes = 0;
-
-            while ($downloadProcess->running()) {
-                if ((time() - $startedAt) > self::DOWNLOAD_MAX_WAIT_SECONDS) {
-                    throw new RuntimeException(
-                        "Tiempo de espera agotado descargando el título #{$titleIdInt}."
-                    );
-                }
-
-                // Actualizar bytes_downloaded en vivo si el archivo .part está creciendo
-                $partialBytes = $this->measureTempDownloadBytes($safeTitleId);
-                if ($partialBytes > $lastReportedBytes) {
-                    $lastReportedBytes = $partialBytes;
-                    $downloadJob->update([
-                        'bytes_downloaded' => $partialBytes,
-                    ]);
-                }
-
-                sleep(self::POLL_INTERVAL_SECONDS);
+            if (!File::isDirectory($this->downloadDir)) {
+                File::makeDirectory($this->downloadDir, 0775, true);
             }
 
-            $downloadResult = $downloadProcess->wait();
-            if ($downloadResult->failed()) {
-                $errorDetail = trim($downloadResult->errorOutput() ?: $downloadResult->output());
+            // 3. Ejecutar el binario yt-dlp directamente con exec()
+            $command = sprintf(
+                '%s --cookies %s -f %s --no-playlist --restrict-filenames -o %s %s 2>&1',
+                escapeshellarg(self::YT_DLP_BINARY),
+                escapeshellarg(self::YT_DLP_COOKIES),
+                escapeshellarg('bestvideo+bestaudio/best'),
+                escapeshellarg($outputFile),
+                escapeshellarg($this->url)
+            );
+
+            $outputLines = [];
+            $exitCode = 0;
+
+            exec($command, $outputLines, $exitCode);
+
+            $commandOutput = trim(implode("\n", $outputLines));
+
+            if ($exitCode !== 0) {
+                $errorTail = trim(implode("\n", array_slice($outputLines, -15)));
                 throw new RuntimeException(
-                    "downloader.py falló con código {$downloadResult->exitCode()}: {$errorDetail}"
+                    "yt-dlp falló con código {$exitCode}: " . ($errorTail !== '' ? $errorTail : 'Sin salida.')
                 );
             }
 
-            Log::info("DEBUG_START: Buscando en " . $this->downloadDir);
-            $files = glob($this->downloadDir . "/*");
-            Log::info("DEBUG_FILES: " . json_encode($files));
-
-            // Verificar que el archivo descargado exista en el directorio de descargas
-            $downloadedFile = $this->findDownloadedFile($safeTitleId);
-            if ($downloadedFile === null || !File::exists($downloadedFile) || File::size($downloadedFile) === 0) {
+            // 4. Verificar que el archivo de salida se creó correctamente
+            clearstatcache(true, $outputFile);
+            if (!File::exists($outputFile) || File::size($outputFile) === 0) {
+                $errorTail = trim(implode("\n", array_slice($outputLines, -15)));
                 throw new RuntimeException(
-                    "La descarga finalizó pero no se encontró un archivo válido en {$this->downloadDir} para el título #{$titleIdInt}."
+                    "La descarga con yt-dlp finalizó pero no se encontró un archivo válido en {$outputFile} para el título #{$titleIdInt}."
+                    . ($errorTail !== '' ? " Salida: {$errorTail}" : '')
                 );
             }
 
-            $fileSize = (int) File::size($downloadedFile);
-            $relativeInputFile = rtrim($this->downloadDir, '/\\') . '/' . basename($downloadedFile);
+            $fileSize = (int) File::size($outputFile);
             $relativeOutputDir = "media/movies/{$safeTitleId}/";
 
             $downloadJob->update([
                 'status' => DownloadJob::STATUS_PROCESSING,
-                'local_path' => $relativeInputFile,
+                'local_path' => $outputFile,
                 'bytes_downloaded' => $fileSize,
                 'total_bytes' => $fileSize,
                 'progress' => 50.0,
             ]);
 
-            Log::info('ProcessMediaDownload: Descarga completada; iniciando conversión HLS.', [
+            Log::info('ProcessMediaDownload: Descarga con yt-dlp completada; iniciando conversión HLS.', [
                 'download_job_id' => $downloadJob->id,
                 'title_id' => $titleIdInt,
-                'local_path' => $relativeInputFile,
+                'local_path' => $outputFile,
                 'size_bytes' => $fileSize,
+                'yt_dlp_output' => mb_substr($commandOutput, -1000),
             ]);
 
             // 5. Ejecutar python converter.py <ruta_archivo_mp4> media/movies/<titleId>/
             $convertResult = Process::path($workingDir)
                 ->timeout(self::CONVERSION_TIMEOUT_SECONDS)
-                ->run([$pythonBin, 'converter.py', $relativeInputFile, $relativeOutputDir]);
+                ->run([$pythonBin, 'converter.py', $outputFile, $relativeOutputDir]);
 
             if ($convertResult->failed()) {
                 $errorDetail = trim($convertResult->errorOutput() ?: $convertResult->output());
@@ -210,7 +207,7 @@ class ProcessMediaDownload implements ShouldQueue
             $downloadJob->update([
                 'status' => DownloadJob::STATUS_READY,
                 'progress' => 100.0,
-                'local_path' => $relativeInputFile,
+                'local_path' => $outputFile,
                 'hls_path' => $hlsRelativePath,
                 'bytes_downloaded' => $fileSize,
                 'total_bytes' => $fileSize,
@@ -224,14 +221,14 @@ class ProcessMediaDownload implements ShouldQueue
             $this->markTitleAsReady($title, $hlsRelativePath);
 
             // Limpiar el archivo temporal .mp4 una vez confirmada la salida HLS
-            if (File::exists($downloadedFile)) {
-                File::delete($downloadedFile);
+            if (File::exists($outputFile)) {
+                File::delete($outputFile);
             }
 
             Log::info('ProcessMediaDownload: Procesamiento HLS completado y DownloadJob marcado como READY.', [
                 'download_job_id' => $downloadJob->id,
                 'title_id' => $titleIdInt,
-                'local_path' => $relativeInputFile,
+                'local_path' => $outputFile,
                 'hls_path' => $hlsRelativePath,
                 'segments_ready' => $segmentsCount,
             ]);
@@ -277,11 +274,11 @@ class ProcessMediaDownload implements ShouldQueue
     }
 
     /**
-     * Resuelve el directorio raíz donde residen downloader.py, converter.py, temp_downloads/ y media/.
+     * Resuelve el directorio raíz donde residen converter.py y media/.
      */
     private function resolveWorkingDirectory(): string
     {
-        if (File::exists(base_path('downloader.py'))) {
+        if (File::exists(base_path('converter.py'))) {
             return base_path();
         }
 
@@ -313,7 +310,7 @@ class ProcessMediaDownload implements ShouldQueue
     }
 
     /**
-     * Aplica la misma sanitización de title_id que downloader.py.
+     * Sanitiza el titleId para construir nombres de archivo y directorios seguros.
      */
     private function sanitizeTitleId(string $titleId): string
     {
@@ -325,55 +322,6 @@ class ProcessMediaDownload implements ShouldQueue
         }
 
         return $cleaned;
-    }
-
-    /**
-     * Mide los bytes descargados actualmente (archivo temporal .part o final) en el directorio de descargas.
-     */
-    private function measureTempDownloadBytes(string $safeTitleId): int
-    {
-        $tempDir = rtrim($this->downloadDir, '/\\');
-        if (!File::isDirectory($tempDir)) {
-            return 0;
-        }
-
-        $matches = array_merge([$tempDir . DIRECTORY_SEPARATOR . $safeTitleId], glob($tempDir . DIRECTORY_SEPARATOR . "{$safeTitleId}.*") ?: []);
-        $maxSize = 0;
-
-        foreach ($matches as $file) {
-            if (is_file($file)) {
-                clearstatcache(true, $file);
-                $size = (int) @filesize($file);
-                if ($size > $maxSize) {
-                    $maxSize = $size;
-                }
-            }
-        }
-
-        return $maxSize;
-    }
-
-    /**
-     * Busca el archivo final descargado por downloader.py dentro del directorio de descargas.
-     */
-    private function findDownloadedFile(string $titleId): ?string
-    {
-        $downloadDir = '/var/www/temp_downloads'; // Ruta absoluta fija
-
-        if (!is_dir($downloadDir)) {
-            return null;
-        }
-
-        // Buscar archivos que comiencen con el ID del título
-        $pattern = $downloadDir . '/' . $titleId . '*';
-        $files = glob($pattern);
-
-        if (empty($files)) {
-            return null;
-        }
-
-        // Devolver el primer archivo encontrado (el más reciente)
-        return $files[0];
     }
 
     /**
