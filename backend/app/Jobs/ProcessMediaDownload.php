@@ -356,25 +356,24 @@ class ProcessMediaDownload implements ShouldQueue
     /**
      * Busca el archivo final descargado por downloader.py dentro del directorio de descargas.
      */
-    private function findDownloadedFile(string $safeTitleId): ?string
+    private function findDownloadedFile(string $titleId): ?string
     {
-        $tempDir = rtrim($this->downloadDir, '/\\');
-        $extensions = ['mp4', 'mkv', 'webm', 'mov', 'ts', 'avi', 'bin'];
+        $downloadDir = '/var/www/temp_downloads'; // Ruta absoluta fija
 
-        // Si el titleId ya trae extensión soportada
-        $directPath = $tempDir . DIRECTORY_SEPARATOR . $safeTitleId;
-        if (File::isFile($directPath)) {
-            return $directPath;
+        if (!is_dir($downloadDir)) {
+            return null;
         }
 
-        foreach ($extensions as $ext) {
-            $candidate = $tempDir . DIRECTORY_SEPARATOR . "{$safeTitleId}.{$ext}";
-            if (File::isFile($candidate)) {
-                return $candidate;
-            }
+        // Buscar archivos que comiencen con el ID del título
+        $pattern = $downloadDir . '/' . $titleId . '*';
+        $files = glob($pattern);
+
+        if (empty($files)) {
+            return null;
         }
 
-        return null;
+        // Devolver el primer archivo encontrado (el más reciente)
+        return $files[0];
     }
 
     /**
