@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
-Descargador de video usando curl (Paso 1) - FlixHN
+Descargador de video con yt-dlp corregido (Paso 1) - FlixHN
 Uso: python3 downloader.py <url> <title_id>
 """
 import re
 import sys
 import subprocess
 from pathlib import Path
-from urllib.parse import urlparse
 
 TEMP_DOWNLOADS_DIR = Path("temp_downloads")
 DEFAULT_EXTENSION = ".mp4"
@@ -27,14 +26,18 @@ def sanitize_title_id(title_id: str) -> str:
 
 def resolve_output_filename(url: str, title_id: str) -> str:
     safe_id = sanitize_title_id(title_id)
-    if Path(safe_id).suffix.lower() in ALLOWED_EXTENSIONS:
-        return safe_id
-    url_suffix = Path(urlparse(url).path).suffix.lower()
-    extension = url_suffix if url_suffix in ALLOWED_EXTENSIONS else DEFAULT_EXTENSION
+    # Intentar obtener la extensión de la URL
+    suffix = ""
+    if "." in safe_id:
+        parts = safe_id.rsplit(".", 1)
+        suffix = "." + parts[-1].lower()
+    
+    extension = suffix if suffix in ALLOWED_EXTENSIONS else DEFAULT_EXTENSION
     return f"{safe_id}{extension}"
 
-def download_video(url: str, title_id: str, output_dir: Path = TEMP_DOWNLOADS_DIR) -> Path:
-    parsed = urlparse(url)
+def download_with_ytdlp(url: str, title_id: str, output_dir: Path = TEMP_DOWNLOADS_DIR) -> Path:
+    """Usa yt-dlp para descargar el video."""
+    parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"URL inválida: '{url}'. Debe comenzar con http:// o https://")
     
@@ -42,55 +45,76 @@ def download_video(url: str, title_id: str, output_dir: Path = TEMP_DOWNLOADS_DI
     filename = resolve_output_filename(url, title_id)
     final_path = output_dir / filename
     
+    # Construir el comando yt-dlp simplificado
+    command = [
+        "yt-dlp",
+        "--newline",
+        "--no-check-certificates",
+        "--restrict-filenames",
+        "--output", str(output_dir / "%(id)s.%(ext)s"),
+        url
+    ]
+    
     log_info(f"Iniciando descarga para título '{title_id}' desde: {url}")
     
     try:
-        # Comando curl con opciones para Netflix
-        cmd = [
-            "curl",
-            "-L",  # Seguir redirecciones
-            "-C", "-",  # Continuar descarga si se interrumpe
-            "-o", str(final_path),
-            "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-            "-H", "Accept-Language: en-US,en;q=0.5",
-            "-H", "Accept-Encoding: gzip, deflate, br",
-            "-H", "Connection: keep-alive",
-            "-H", "Upgrade-Insecure-Requests: 1",
-            url
-        ]
+        # Ejecutar yt-dlp
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1
+        )
         
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        # Leer la salida en tiempo real
+        progress_lines = []
+        for line in iter(process.stdout.readline, ''):
+            line = line.strip()
+            if line:
+                progress_lines.append(line)
+                # Imprimir líneas importantes
+                if "DEBUG:" in line or "ERROR" in line.upper() or "%" in line:
+                    print(f"[YT-DLP] {line}", file=sys.stdout, flush=True)
         
-        if result.returncode != 0:
-            raise RuntimeError(f"curl falló: {result.stderr}")
+        process.wait()
         
-        # Verificar que el archivo existe y no está vacío
-        if not final_path.exists():
-            raise FileNotFoundError(f"El archivo no se encontró después de la descarga: {final_path}")
+        if process.returncode != 0:
+            # Últimas líneas de error
+            last_errors = "\n".join(progress_lines[-10:])
+            raise RuntimeError(f"yt-dlp falló. Últimos logs: {last_errors}")
         
-        if final_path.stat().st_size == 0:
-            raise IOError("El archivo descargado está vacío (0 bytes).")
+        # Buscar el archivo creado
+        created_files = list(output_dir.glob("*"))
+        if not created_files:
+            raise RuntimeError("yt-dlp no creó ningún archivo.")
+        
+        # Tomar el último archivo creado
+        final_path = max(created_files, key=lambda x: x.stat().st_mtime)
         
         log_info(f"Descarga completada: {final_path} ({final_path.stat().st_size} bytes)")
         return final_path
         
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("Timeout en descarga con yt-dlp")
     except Exception as e:
-        log_error(f"Error durante la descarga: {e}")
-        raise
+        raise RuntimeError(f"Error en descarga con yt-dlp: {str(e)}")
 
 def main() -> int:
     if len(sys.argv) < 3:
         log_error("Uso: python3 downloader.py <url> <title_id>")
         return 1
+    
     url = sys.argv[1]
     title_id = sys.argv[2]
+    
     try:
-        download_video(url, title_id)
+        download_with_ytdlp(url, title_id)
         return 0
     except Exception as exc:
-        log_error(f"Error durante la descarga: {exc}")
+        log_error(str(exc))
         return 1
 
 if __name__ == "__main__":
+    import urllib.parse
     sys.exit(main())
