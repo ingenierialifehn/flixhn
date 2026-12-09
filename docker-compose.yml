@@ -33,6 +33,7 @@ services:
       - ./backend:/var/www/html
       - backend_vendor:/var/www/html/vendor
       - ./backend/storage/media:/var/www/html/storage/media
+      - ./scripts:/var/www/scripts:ro
       - backend_storage_app:/var/www/html/storage/app
       - backend_storage_framework:/var/www/html/storage/framework
       - backend_storage_logs:/var/www/html/storage/logs
@@ -56,10 +57,15 @@ services:
       APP_CONFIG_CACHE: /tmp/config.php
       APP_PACKAGES_CACHE: /tmp/packages.php
       APP_SERVICES_CACHE: /tmp/services.php
-      FLIXGRAB_DAEMON_URL: http://host.docker.internal:8001
+      AUTH_WORKER_URL: http://auth_worker:4000
+      FLIXGRAB_DAEMON_URL: http://flixgrab_daemon:8001
+      HLS_CONVERTER_SCRIPT: /var/www/scripts/convert_to_hls.sh
+      FLIXGRAB_MIN_FREE_SPACE_MB: 2048
     depends_on:
       db:
         condition: service_healthy
+      auth_worker:
+        condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
@@ -117,8 +123,51 @@ services:
       dockerfile: Dockerfile
     container_name: flixhn_auth_worker
     restart: unless-stopped
+    ports:
+      - "4000:4000"
     volumes:
       - /home/server01/MediaImporter/configs/Cookies:/app/cookies
+    networks:
+      - flixhn_net
+
+  # Remote Media Ingestion & Queue Daemon (Python 3 + yt-dlp + FFmpeg)
+  flixgrab_daemon:
+    build:
+      context: .
+      dockerfile: daemon/Dockerfile
+    container_name: flixhn_flixgrab_daemon
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./backend/storage/media:/var/www/html/storage/media
+      - ./scripts:/app/scripts:ro
+      - backend_storage_logs:/var/www/html/storage/logs
+    environment:
+      DB_HOST: db
+      DB_PORT: 3306
+      DB_DATABASE: ${DB_DATABASE:-flixhn}
+      DB_USERNAME: ${DB_USERNAME:-flixhn_user}
+      DB_PASSWORD: ${DB_PASSWORD:-flixhn_secret}
+      AUTH_WORKER_URL: http://auth_worker:4000
+      LOCAL_HLS_STORAGE_DIR: /var/www/html/storage/media
+      HLS_CONVERTER_SCRIPT: /app/scripts/convert_to_hls.sh
+      MIN_FREE_DISK_GB: 5
+      MAX_DOWNLOAD_RETRIES: 3
+      RETRY_BASE_DELAY_SECONDS: 5
+      FLIXGRAB_HOST: 0.0.0.0
+      FLIXGRAB_PORT: 8001
+    depends_on:
+      db:
+        condition: service_healthy
+      auth_worker:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     networks:
       - flixhn_net
 
