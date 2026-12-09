@@ -31,8 +31,8 @@ const resolveItemStreamUrl = (item) =>
   ).trim();
 
 /**
- * Botón reactivo "+ FlixGrab / Descargar" conectado a POST/GET /api/download.php
- * para descargar streams HLS (.m3u8) de OTTSync en segundo plano con yt-dlp -> .mp4.
+ * Botón reactivo "+ FlixGrab / Descargar" conectado a POST/GET /api/download
+ * para descargar streams HLS (.m3u8) de OTTSync en segundo plano con FFmpeg -> .mp4.
  */
 const FlixGrabDownloadButton = ({
   item,
@@ -42,6 +42,9 @@ const FlixGrabDownloadButton = ({
   className = '',
 }) => {
   const itemTitle = String(item?.title || item?.name || 'Sin Título').trim();
+  const itemUniqueId = String(
+    item?.unique_id || item?.external_id || item?.tmdb_id || item?.title_id || item?.id || ''
+  ).trim();
 
   const [job, setJob] = useState(initialJob);
   const [status, setStatus] = useState(() => {
@@ -112,12 +115,20 @@ const FlixGrabDownloadButton = ({
   );
 
   const checkServerFileStatus = useCallback(
-    async (titleToCheck, triggerComplete = true) => {
-      if (!titleToCheck) return null;
+    async (target, triggerComplete = true) => {
+      const params =
+        typeof target === 'string'
+          ? { title: target, ...(itemUniqueId ? { id: itemUniqueId } : {}) }
+          : target?.filename
+            ? { filename: target.filename }
+            : {
+                title: target?.title || itemTitle,
+                ...(target?.id ? { id: target.id } : {}),
+              };
+
+      if (!params.filename && !params.title) return null;
       try {
-        const { data } = await api.get('/download.php', {
-          params: { title: titleToCheck },
-        });
+        const { data } = await api.get('/download', { params });
         if (data && (data.available || data.downloading || data.status === 'error')) {
           syncFromWorkerPayload(data, triggerComplete);
         }
@@ -126,14 +137,14 @@ const FlixGrabDownloadButton = ({
         return null;
       }
     },
-    [syncFromWorkerPayload]
+    [itemTitle, itemUniqueId, syncFromWorkerPayload]
   );
 
   const startPolling = useCallback(
-    (titleToCheck) => {
+    (target) => {
       stopPolling();
       pollTimerRef.current = setInterval(() => {
-        checkServerFileStatus(titleToCheck, true);
+        checkServerFileStatus(target, true);
       }, POLL_INTERVAL_MS);
     },
     [checkServerFileStatus, stopPolling]
@@ -144,9 +155,10 @@ const FlixGrabDownloadButton = ({
 
     // Verificar al montar si el archivo .mp4 ya existe o está descargando en el servidor
     if (itemTitle) {
-      checkServerFileStatus(itemTitle, false).then((data) => {
+      const initialTarget = { title: itemTitle, id: itemUniqueId || undefined };
+      checkServerFileStatus(initialTarget, false).then((data) => {
         if (isMountedRef.current && data && (data.downloading || data.status === 'downloading')) {
-          startPolling(itemTitle);
+          startPolling(data.filename ? { filename: data.filename } : initialTarget);
         }
       });
     }
@@ -155,7 +167,7 @@ const FlixGrabDownloadButton = ({
       isMountedRef.current = false;
       stopPolling();
     };
-  }, [itemTitle, checkServerFileStatus, startPolling, stopPolling]);
+  }, [itemTitle, itemUniqueId, checkServerFileStatus, startPolling, stopPolling]);
 
   const handleStartDownload = async (e) => {
     e.stopPropagation();
@@ -173,9 +185,10 @@ const FlixGrabDownloadButton = ({
     setStatus('DOWNLOADING');
 
     try {
-      const { data } = await api.post('/download.php', {
+      const { data } = await api.post('/download', {
         title: itemTitle,
         stream_url: streamUrl,
+        ...(itemUniqueId ? { id: itemUniqueId } : {}),
       });
 
       if (data?.status === 'error') {
@@ -194,7 +207,11 @@ const FlixGrabDownloadButton = ({
           },
           false
         );
-        startPolling(itemTitle);
+        startPolling(
+          data?.filename
+            ? { filename: data.filename }
+            : { title: itemTitle, id: itemUniqueId || undefined }
+        );
       }
     } catch (err) {
       const msg =
@@ -247,12 +264,12 @@ const FlixGrabDownloadButton = ({
         {onPlay ? (
           <>
             <Play className="w-3.5 h-3.5 fill-emerald-400 text-emerald-400 shrink-0" />
-            <span className="truncate">Disponible · Reproducir</span>
+            <span className="truncate">Descarga completada · Reproducir</span>
           </>
         ) : (
           <>
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span className="truncate">Disponible</span>
+            <span className="truncate">Descarga completada</span>
           </>
         )}
       </button>
@@ -293,7 +310,7 @@ const FlixGrabDownloadButton = ({
 
         {(speed || eta) && (
           <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 px-0.5">
-            <span>{speed || 'yt-dlp'}</span>
+            <span>{speed || 'FFmpeg'}</span>
             <span>{eta ? `ETA ${eta}` : ''}</span>
           </div>
         )}
@@ -332,7 +349,7 @@ const FlixGrabDownloadButton = ({
       onClick={handleStartDownload}
       disabled={isSubmitting}
       className={`flex items-center justify-center gap-1.5 w-full py-2 px-2.5 rounded-lg text-xs font-bold transition-all shadow-md shadow-red-950/40 bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 disabled:opacity-60 text-white active:scale-95 cursor-pointer ${className}`}
-      title="Descargar video completo (.mp4) en segundo plano vía /api/download.php"
+      title="Descargar video completo (.mp4) en segundo plano vía /api/download"
     >
       {isSubmitting ? (
         <>

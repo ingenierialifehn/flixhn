@@ -71,7 +71,7 @@ export default function FlixGrabAdmin() {
     try {
       const [jobsRes, workerRes] = await Promise.allSettled([
         api.get('/admin/flixgrab/jobs'),
-        api.get('/download.php', { params: { action: 'list' } }),
+        api.get('/download', { params: { action: 'list' } }),
       ]);
 
       if (jobsRes.status === 'fulfilled' && jobsRes.value.data?.success) {
@@ -174,7 +174,7 @@ export default function FlixGrabAdmin() {
 
     setSubmitting(true);
     try {
-      const res = await api.post('/download.php', {
+      const res = await api.post('/download', {
         title: cleanTitle,
         stream_url: cleanUrl,
       });

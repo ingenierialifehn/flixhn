@@ -20,6 +20,27 @@ class DownloadController extends Controller
     }
 
     /**
+     * POST /api/download — Inicia una descarga HLS (.m3u8) -> .mp4 en segundo plano con FFmpeg.
+     * GET  /api/download — Consulta el estado (?filename=... o ?title=...) o lista descargas (?action=list).
+     */
+    public function directDownload(Request $request): JsonResponse
+    {
+        if (!defined('FLIXHN_DOWNLOAD_WORKER_LIBRARY_ONLY')) {
+            define('FLIXHN_DOWNLOAD_WORKER_LIBRARY_ONLY', true);
+        }
+
+        require_once base_path('download_worker.php');
+
+        $result = flixhn_process_download_request(
+            $request->method(),
+            $request->query->all(),
+            $request->all()
+        );
+
+        return response()->json($result['body'], $result['code']);
+    }
+
+    /**
      * POST /api/download/request
      * Solicitar una nueva descarga controlada por FlixGrab / ProcessMediaDownload.
      */

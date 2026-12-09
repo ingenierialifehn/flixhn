@@ -101,6 +101,7 @@ Route::get('/media/local-image', [App\Http\Controllers\MediaStreamController::cl
 Route::post('/media/search', [MediaCatalogController::class, 'search']);
 Route::get('/media/{id}/availability', [MediaCatalogController::class, 'availability']);
 
+Route::match(['get', 'post'], '/download', [DownloadController::class, 'directDownload']);
 Route::post('/download/request', [DownloadController::class, 'requestDownload']);
 Route::get('/download/{id}/status', [DownloadController::class, 'status']);
 Route::post('/download/{id}/cancel', [DownloadController::class, 'cancel']);

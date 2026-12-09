@@ -410,30 +410,68 @@ export default function OttRemoteCatalogExplorer({
     };
   }, []);
 
-  const sanitizeTitleKey = useCallback((titleStr) => {
-    return String(titleStr || '')
-      .trim()
-      .replace(/[^A-Za-z0-9_-]/g, '_')
+  const sanitizeTitleKey = useCallback((titleStr, uniqueId = null) => {
+    const normalizeAscii = (val) =>
+      String(val || '')
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim();
+
+    let clean = normalizeAscii(titleStr)
+      .replace(/\s+/g, '_')
+      .replace(/[^A-Za-z0-9_-]/g, '')
       .replace(/_+/g, '_')
-      .replace(/^_+|_+$/g, '')
-      .toLowerCase();
+      .replace(/^_+|_+$/g, '');
+
+    if (!clean) clean = 'video';
+
+    const cleanId = uniqueId
+      ? normalizeAscii(uniqueId)
+          .replace(/[^A-Za-z0-9_-]/g, '')
+          .replace(/^_+|_+$/g, '')
+      : '';
+
+    let stem = clean;
+    if (cleanId) {
+      const suffix = `_${cleanId}`;
+      if (clean.toLowerCase().endsWith(suffix.toLowerCase())) {
+        stem = clean.slice(0, 50).replace(/_+$/g, '') || cleanId.slice(0, 50);
+      } else if (cleanId.length >= 50) {
+        stem = cleanId.slice(0, 50);
+      } else {
+        const budget = 50 - suffix.length;
+        const basePart = clean.slice(0, budget).replace(/_+$/g, '');
+        stem = basePart ? `${basePart}${suffix}` : cleanId;
+      }
+    } else {
+      stem = clean.slice(0, 50).replace(/_+$/g, '') || 'video';
+    }
+
+    return stem.toLowerCase();
   }, []);
 
   /**
-   * Consulta periódicamente GET /api/download.php?title=... para detectar cuando el .mp4
-   * final ya existe en /var/www/html/storage/media/ y cambiar el estado a "Disponible".
+   * Consulta periódicamente GET /api/download.php?filename=... (o ?title=...&id=...) para detectar
+   * cuando el .mp4 final ya existe en /var/www/html/storage/media/ y cambiar el estado a "Disponible".
    */
   const startWorkerPolling = useCallback(
-    (item) => {
-      if (!item?.title) return;
-      const pollKey = sanitizeTitleKey(item.title) || String(item.id || item.title);
+    (item, targetFilename = null) => {
+      if (!item?.title && !targetFilename) return;
+      const itemUniqueId = String(
+        item?.unique_id || item?.external_id || item?.tmdb_id || item?.title_id || item?.id || ''
+      ).trim();
+      const pollKey =
+        (targetFilename ? String(targetFilename).toLowerCase() : '') ||
+        sanitizeTitleKey(item?.title, itemUniqueId) ||
+        String(item?.id || item?.title);
       stopWorkerPolling(pollKey);
 
       const checkOnce = async () => {
         try {
-          const res = await api.get('/download.php', {
-            params: { title: item.title },
-          });
+          const params = targetFilename
+            ? { filename: targetFilename }
+            : { title: item.title, ...(itemUniqueId ? { id: itemUniqueId } : {}) };
+          const res = await api.get('/download', { params });
           const info = res?.data;
           if (!info) return;
 
@@ -581,10 +619,15 @@ export default function OttRemoteCatalogExplorer({
           throw new Error('No se encontró un enlace HLS (stream_url) válido para descargar este título.');
         }
 
-        // 2. Enviar petición POST a api/download.php con title y stream_url
-        const downloadRes = await api.post('/download.php', {
+        // 2. Enviar petición POST a api/download.php con title, id único y stream_url
+        const uniqueMovieId = String(
+          item.unique_id || item.external_id || item.tmdb_id || resolvedTitleId || item.id || ''
+        ).trim();
+
+        const downloadRes = await api.post('/download', {
           title: item.title,
           stream_url: resolvedUrl,
+          ...(uniqueMovieId ? { id: uniqueMovieId } : {}),
         });
 
         const data = downloadRes?.data || {};
@@ -593,7 +636,9 @@ export default function OttRemoteCatalogExplorer({
         }
 
         const isAlreadyAvailable = Boolean(data.available || data.state === 'available');
-        const outputPath = data.path || `/var/www/html/storage/media/${sanitizeTitleKey(item.title)}.mp4`;
+        const outputPath =
+          data.path ||
+          `/var/www/html/storage/media/${sanitizeTitleKey(item.title, uniqueMovieId)}.mp4`;
 
         // 3. Actualizar la tarjeta en la grilla inmediatamente ("Descargando..." o "Disponible")
         setResults((prev) =>
@@ -618,15 +663,15 @@ export default function OttRemoteCatalogExplorer({
           )
         );
 
-        // Si está descargando en segundo plano, iniciar sondeo hasta confirmar archivo .mp4
+        // Si está descargando en segundo plano, iniciar sondeo usando el filename exacto generado
         if (!isAlreadyAvailable) {
-          startWorkerPolling(item);
+          startWorkerPolling(item, data.filename || null);
         }
 
         // Notificar a la cola local si el componente padre está suscrito
         if (onTaskCreated) {
           onTaskCreated({
-            id: `ytdlp_${sanitizeTitleKey(item.title)}`,
+            id: `worker_${data.safe_title || sanitizeTitleKey(item.title, uniqueMovieId)}`,
             title_id: resolvedTitleId,
             title: item.title,
             provider: assignedProvider,
@@ -635,7 +680,9 @@ export default function OttRemoteCatalogExplorer({
             quality: item.quality || '1080p',
             status: isAlreadyAvailable ? 'completed' : 'downloading',
             progress: isAlreadyAvailable ? 100 : Number(data.progress || 0),
-            download_speed: isAlreadyAvailable ? 'Disponible' : 'yt-dlp (HLS → MP4)',
+            download_speed: isAlreadyAvailable
+              ? 'Disponible'
+              : `${data.engine === 'ffmpeg' ? 'FFmpeg' : 'yt-dlp'} (HLS → MP4)`,
             file_path: outputPath,
             download_url: resolvedUrl,
           });
@@ -767,17 +814,26 @@ export default function OttRemoteCatalogExplorer({
           // Cruzar con archivos .mp4 ya disponibles o en descarga en /var/www/html/storage/media/
           let enriched = data;
           try {
-            const listRes = await api.get('/download.php', { params: { action: 'list' } });
+            const listRes = await api.get('/download', { params: { action: 'list' } });
             const workerItems = Array.isArray(listRes?.data?.items) ? listRes.data.items : [];
             if (workerItems.length > 0) {
               const byKey = new Map();
               workerItems.forEach((wi) => {
+                if (wi?.unique_id) byKey.set(`id:${String(wi.unique_id).toLowerCase()}`, wi);
+                if (wi?.base_safe_title) byKey.set(String(wi.base_safe_title).toLowerCase(), wi);
                 if (wi?.safe_title) byKey.set(String(wi.safe_title).toLowerCase(), wi);
+                if (wi?.title) byKey.set(sanitizeTitleKey(wi.title, wi.unique_id), wi);
                 if (wi?.title) byKey.set(sanitizeTitleKey(wi.title), wi);
               });
 
               enriched = data.map((entry) => {
-                const match = byKey.get(sanitizeTitleKey(entry.title));
+                const entryUniqueId = String(
+                  entry.unique_id || entry.external_id || entry.tmdb_id || entry.title_id || entry.id || ''
+                ).trim();
+                const match =
+                  (entryUniqueId ? byKey.get(`id:${entryUniqueId.toLowerCase()}`) : null) ||
+                  byKey.get(sanitizeTitleKey(entry.title, entryUniqueId)) ||
+                  byKey.get(sanitizeTitleKey(entry.title));
                 if (!match) return entry;
                 if (match.available || match.status === 'available') {
                   return {
@@ -794,7 +850,7 @@ export default function OttRemoteCatalogExplorer({
                   };
                 }
                 if (match.downloading || match.status === 'downloading') {
-                  startWorkerPolling(entry);
+                  startWorkerPolling(entry, match.filename || null);
                   return {
                     ...entry,
                     is_downloading: true,
