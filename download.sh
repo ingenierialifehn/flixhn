@@ -1,7 +1,7 @@
 #!/bin/bash
 # download.sh
 
-YT_DLP="/home/server01/.local/bin/yt-dlp"
+YT_DLP="python3 -m yt_dlp"
 COOKIES="/home/server01/netflix_cookies.txt"
 OUTPUT_DIR="/var/www/html/storage/media/"
 
