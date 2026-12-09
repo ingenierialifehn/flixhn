@@ -8,13 +8,17 @@ Servicio en segundo plano que:
 """
 
 import os
+import re
 import sys
 import json
 import time
 import queue
+import random
+import shutil
 import signal
 import logging
 import argparse
+import tempfile
 import subprocess
 import threading
 import ctypes
@@ -22,12 +26,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+
+import requests
 
 # Cargar configuración interna
 from config import (
     PID_FILE,
     LOG_FILE,
+    MEDIA_DIR,
     DOWNLOADS_DIR,
     POLL_INTERVAL_SECONDS,
     MAX_CONCURRENT_DOWNLOADS,
@@ -61,10 +68,268 @@ logger = logging.getLogger("FlixGrabDaemon")
 running = True
 wakeup_event = threading.Event()
 urgent_queue: "queue.Queue[Any]" = queue.Queue()
+remote_ingest_queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
 cancelled_refs: set = set()
 cancelled_lock = threading.Lock()
 active_futures_lock = threading.Lock()
 active_job_ids: set = set()
+
+# Parámetros de resiliencia, almacenamiento y Session-Based Ingestion
+MIN_FREE_DISK_GB = float(os.getenv("MIN_FREE_DISK_GB", "2.0"))
+MAX_DOWNLOAD_RETRIES = max(1, int(os.getenv("MAX_DOWNLOAD_RETRIES", "3")))
+RETRY_BASE_DELAY_SECONDS = float(os.getenv("RETRY_BASE_DELAY_SECONDS", "5.0"))
+AUTH_WORKER_URL = os.getenv("AUTH_WORKER_URL", "http://auth_worker:4000").rstrip("/")
+LOCAL_HLS_STORAGE_DIR = Path(os.getenv("LOCAL_HLS_STORAGE_DIR", str(MEDIA_DIR)))
+YTDLP_BINARY = os.getenv("YTDLP_PATH", "yt-dlp")
+FFMPEG_BINARY = os.getenv("FFMPEG_PATH", "ffmpeg")
+HLS_CONVERTER_SCRIPT = Path(
+    os.getenv(
+        "HLS_CONVERTER_SCRIPT",
+        str(Path(__file__).resolve().parent.parent / "scripts" / "convert_to_hls.sh"),
+    )
+)
+
+RETRYABLE_EXCEPTIONS = (
+    ConnectionError,
+    TimeoutError,
+    OSError,
+    requests.RequestException,
+    subprocess.TimeoutExpired,
+    subprocess.CalledProcessError,
+)
+
+
+def check_disk_space(target_path: Optional[Path] = None, min_free_gb: float = MIN_FREE_DISK_GB) -> tuple[bool, float]:
+    """
+    Verifica el espacio libre en disco antes de iniciar una ingesta o descarga.
+    Retorna (hay_espacio_suficiente, gigabytes_libres).
+    """
+    check_path = Path(target_path or LOCAL_HLS_STORAGE_DIR)
+    while not check_path.exists() and check_path.parent != check_path:
+        check_path = check_path.parent
+
+    usage = shutil.disk_usage(check_path)
+    free_gb = usage.free / (1024 ** 3)
+    return free_gb >= min_free_gb, round(free_gb, 2)
+
+
+def _sleep_with_cancel(seconds: float, is_cancelled_fn: Optional[Callable[[], bool]] = None) -> bool:
+    """Espera de backoff interrumpible si se cancela la tarea o se detiene el daemon."""
+    deadline = time.time() + max(0.0, seconds)
+    while time.time() < deadline:
+        if not running or (is_cancelled_fn and is_cancelled_fn()):
+            return False
+        time.sleep(min(0.5, max(0.05, deadline - time.time())))
+    return running and not (is_cancelled_fn and is_cancelled_fn())
+
+
+def _is_retryable_error(exc: Exception) -> bool:
+    """Determina si una excepción corresponde a un fallo transitorio de red/conexión."""
+    if isinstance(exc, RETRYABLE_EXCEPTIONS):
+        return True
+    msg = str(exc).lower()
+    transient_markers = (
+        "connection",
+        "timed out",
+        "timeout",
+        "temporarily unavailable",
+        "network",
+        "reset by peer",
+        "broken pipe",
+        "502",
+        "503",
+        "504",
+        "http error 5",
+    )
+    return any(marker in msg for marker in transient_markers)
+
+
+def _run_with_retries(
+    operation_name: str,
+    fn: Callable[[], Any],
+    max_retries: int = MAX_DOWNLOAD_RETRIES,
+    base_delay: float = RETRY_BASE_DELAY_SECONDS,
+    is_cancelled_fn: Optional[Callable[[], bool]] = None,
+) -> Any:
+    """Ejecuta una operación con reintentos automáticos y backoff exponencial ante fallos de conexión."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, max_retries + 1):
+        if not running or (is_cancelled_fn and is_cancelled_fn()):
+            raise RuntimeError(f"Operación '{operation_name}' cancelada antes del intento {attempt}.")
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= max_retries or not _is_retryable_error(exc):
+                logger.error(
+                    f"[{operation_name}] Falló definitivamente en intento {attempt}/{max_retries}: {exc}"
+                )
+                raise
+
+            delay = (base_delay * (2 ** (attempt - 1))) + random.uniform(0.25, 1.5)
+            logger.warning(
+                f"[{operation_name}] Fallo transitorio en intento {attempt}/{max_retries} ({exc}). "
+                f"Reintentando en {delay:.1f}s..."
+            )
+            if not _sleep_with_cancel(delay, is_cancelled_fn):
+                raise RuntimeError(f"Operación '{operation_name}' cancelada durante espera de reintento.")
+
+    if last_exc:
+        raise last_exc
+    return None
+
+
+def _sanitize_slug(title: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (title or "").strip().lower()).strip("-")
+    return (slug or f"media-{int(time.time())}")[:120]
+
+
+def _fetch_session_cookies(session_id: str) -> list[dict[str, Any]]:
+    """Obtiene cookies de sesión JSON desde el servicio auth-worker."""
+    endpoints = [
+        f"{AUTH_WORKER_URL}/sessions/{session_id}/cookies",
+        f"{AUTH_WORKER_URL}/cookies/{session_id}",
+    ]
+    last_error = "No response"
+    for endpoint in endpoints:
+        try:
+            resp = requests.get(endpoint, headers={"Accept": "application/json"}, timeout=20)
+            if resp.status_code == 200:
+                payload = resp.json()
+                cookies = payload.get("cookies") if isinstance(payload, dict) else payload
+                if isinstance(cookies, list) and cookies:
+                    return [c for c in cookies if isinstance(c, dict)]
+            last_error = f"HTTP {resp.status_code} ({endpoint})"
+        except requests.RequestException as exc:
+            last_error = str(exc)
+            raise
+    raise RuntimeError(f"No se pudieron obtener cookies de sesión '{session_id}' desde auth-worker: {last_error}")
+
+
+def _write_netscape_cookies(cookies: list[dict[str, Any]], cookie_file: Path) -> None:
+    lines = ["# Netscape HTTP Cookie File", "# FlixHN Session-Based Ingestion", ""]
+    for c in cookies:
+        domain = str(c.get("domain", ""))
+        name = str(c.get("name", ""))
+        value = str(c.get("value", ""))
+        if not domain or not name:
+            continue
+        include_subdomains = "TRUE" if domain.startswith(".") else "FALSE"
+        c_path = str(c.get("path", "/"))
+        secure = "TRUE" if c.get("secure") else "FALSE"
+        raw_exp = c.get("expires", c.get("expirationDate", 0))
+        try:
+            expires = str(int(float(raw_exp))) if float(raw_exp) > 0 else "0"
+        except (TypeError, ValueError):
+            expires = "0"
+        lines.append("\t".join([domain, include_subdomains, c_path, secure, expires, name, value]))
+
+    if len(lines) <= 3:
+        raise RuntimeError("El payload de auth-worker no contiene cookies válidas.")
+
+    cookie_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(cookie_file, 0o600)
+    except OSError:
+        pass
+
+
+def execute_remote_media_ingestion(job: dict[str, Any]) -> dict[str, Any]:
+    """
+    Ejecuta un pipeline completo de Session-Based Ingestion (OTT Provider Agnostic):
+    1. Verifica espacio libre en disco.
+    2. Obtiene cookies desde auth-worker con reintentos automáticos.
+    3. Descarga el Remote Media Source a un MP4 temporal con yt-dlp.
+    4. Convierte el MP4 a Local HLS Storage mediante scripts/convert_to_hls.sh o ffmpeg.
+    5. Publica los archivos finales en /var/www/html/storage/media/{title}/.
+    """
+    url = str(job.get("url") or "").strip()
+    session_id = str(job.get("session_id") or "").strip()
+    title = str(job.get("title") or "").strip() or f"media-{int(time.time())}"
+    multi_bitrate = bool(job.get("multi_bitrate", True))
+
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("URL de Remote Media Source inválida.")
+    if not session_id:
+        raise ValueError("session_id es obligatorio para Session-Based Ingestion.")
+
+    has_space, free_gb = check_disk_space(LOCAL_HLS_STORAGE_DIR)
+    if not has_space:
+        raise RuntimeError(
+            f"Espacio insuficiente en Local HLS Storage ({free_gb:.2f} GB libres, "
+            f"mínimo requerido {MIN_FREE_DISK_GB:.2f} GB)."
+        )
+
+    slug = _sanitize_slug(title)
+    work_dir = Path(tempfile.mkdtemp(prefix="flixhn_ingest_"))
+    cookie_file = work_dir / "cookies.txt"
+    temp_mp4 = work_dir / "source.mp4"
+    temp_hls_dir = work_dir / "hls"
+    temp_hls_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        logger.info(f"[RemoteIngest] Iniciando ingesta para '{title}' (session={session_id}, libre={free_gb:.2f} GB)")
+
+        cookies = _run_with_retries(
+            f"AuthWorker:{session_id}",
+            lambda: _fetch_session_cookies(session_id),
+        )
+        _write_netscape_cookies(cookies, cookie_file)
+
+        def _download_step():
+            cmd = [
+                YTDLP_BINARY,
+                "--cookies", str(cookie_file),
+                "--no-playlist",
+                "--retries", "5",
+                "--fragment-retries", "10",
+                "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+                "--merge-output-format", "mp4",
+                "-o", str(temp_mp4),
+                url,
+            ]
+            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=3600)
+
+        _run_with_retries(f"YtDlp:{slug}", _download_step)
+
+        if not temp_mp4.exists() or temp_mp4.stat().st_size < 1024:
+            raise RuntimeError("El archivo temporal MP4 no fue generado correctamente por yt-dlp.")
+
+        if HLS_CONVERTER_SCRIPT.exists() and sys.platform != "win32":
+            hls_cmd = ["bash", str(HLS_CONVERTER_SCRIPT), str(temp_mp4), str(temp_hls_dir), "multi" if multi_bitrate else "single"]
+        else:
+            hls_cmd = [
+                FFMPEG_BINARY,
+                "-y",
+                "-i", str(temp_mp4),
+                "-c:v", "libx264",
+                "-c:a", "aac",
+                "-hls_time", "6",
+                "-hls_list_size", "0",
+                "-hls_segment_filename", str(temp_hls_dir / "segment_%05d.ts"),
+                "-f", "hls",
+                str(temp_hls_dir / "index.m3u8"),
+            ]
+
+        subprocess.run(hls_cmd, check=True, capture_output=True, text=True, timeout=7200)
+
+        LOCAL_HLS_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+        final_dir = LOCAL_HLS_STORAGE_DIR / slug
+        if final_dir.exists():
+            shutil.rmtree(final_dir)
+        shutil.copytree(temp_hls_dir, final_dir)
+
+        playlist = "master.m3u8" if (final_dir / "master.m3u8").exists() else "index.m3u8"
+        logger.info(f"[RemoteIngest] Completado '{title}' -> {final_dir / playlist}")
+        return {
+            "status": "completed",
+            "title": title,
+            "slug": slug,
+            "storage_path": str(final_dir),
+            "playlist": str(final_dir / playlist),
+        }
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def signal_handler(signum, frame):
@@ -99,12 +364,31 @@ def _clear_cancelled(job_db_id: int, job_uuid: Optional[str] = None):
 def _execute_download_job_worker(job_dict: dict):
     job_db_id = int(job_dict["id"])
     job_uuid = job_dict.get("job_id")
+    cancel_check = lambda: _is_job_cancelled(job_db_id, job_uuid)
+
     try:
-        executor = DownloadJobExecutor(
-            job_dict,
-            is_cancelled_fn=lambda: _is_job_cancelled(job_db_id, job_uuid),
+        has_space, free_gb = check_disk_space(LOCAL_HLS_STORAGE_DIR)
+        if not has_space:
+            logger.error(
+                f"DownloadJob #{job_db_id} omitido por espacio insuficiente en disco "
+                f"({free_gb:.2f} GB libres < {MIN_FREE_DISK_GB:.2f} GB requeridos)."
+            )
+            return
+
+        def _run_attempt():
+            executor = DownloadJobExecutor(
+                job_dict,
+                is_cancelled_fn=cancel_check,
+            )
+            executor.execute()
+
+        _run_with_retries(
+            operation_name=f"DownloadJob #{job_db_id}",
+            fn=_run_attempt,
+            max_retries=MAX_DOWNLOAD_RETRIES,
+            base_delay=RETRY_BASE_DELAY_SECONDS,
+            is_cancelled_fn=cancel_check,
         )
-        executor.execute()
     except Exception as exc:
         logger.error(f"Error inesperado ejecutando DownloadJob #{job_db_id}: {exc}")
     finally:
@@ -114,7 +398,15 @@ def _execute_download_job_worker(job_dict: dict):
 
 
 def _submit_download_job(executor_pool: ThreadPoolExecutor, job_ref: Any) -> bool:
-    """Reclama atómicamente una tarea en `download_jobs` y la envía al pool de descarga."""
+    """Verifica espacio en disco, reclama atómicamente una tarea en `download_jobs` y la envía al pool."""
+    has_space, free_gb = check_disk_space(LOCAL_HLS_STORAGE_DIR)
+    if not has_space:
+        logger.warning(
+            f"Cola en pausa temporal: espacio libre insuficiente ({free_gb:.2f} GB < {MIN_FREE_DISK_GB:.2f} GB). "
+            f"No se despachará job={job_ref}."
+        )
+        return False
+
     claimed = claim_download_job(job_ref)
     if not claimed:
         return False
@@ -129,6 +421,14 @@ def _submit_download_job(executor_pool: ThreadPoolExecutor, job_ref: Any) -> boo
     logger.info(f"Despachando DownloadJob #{job_db_id} ('{claimed.get('title')}') al pool de descarga inmediata.")
     executor_pool.submit(_execute_download_job_worker, claimed)
     return True
+
+
+def _execute_remote_ingest_worker(job: dict[str, Any]):
+    title = job.get("title") or job.get("url")
+    try:
+        execute_remote_media_ingestion(job)
+    except Exception as exc:
+        logger.error(f"[RemoteIngest] Error procesando '{title}': {exc}")
 
 
 class ImmediateTriggerHandler(BaseHTTPRequestHandler):
@@ -150,11 +450,17 @@ class ImmediateTriggerHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if path == "/health":
+            disk_ok, free_gb = check_disk_space(LOCAL_HLS_STORAGE_DIR)
             self._reply(200, {
-                "status": "healthy",
+                "status": "healthy" if disk_ok else "degraded",
                 "service": "FlixGrab OTT Background Daemon",
                 "pid": os.getpid(),
                 "downloads_dir": str(DOWNLOADS_DIR),
+                "local_hls_storage": str(LOCAL_HLS_STORAGE_DIR),
+                "disk_free_gb": free_gb,
+                "min_free_disk_gb": MIN_FREE_DISK_GB,
+                "disk_space_ok": disk_ok,
+                "max_retries": MAX_DOWNLOAD_RETRIES,
                 "timestamp": datetime.now().isoformat(),
             })
             return
@@ -182,6 +488,37 @@ class ImmediateTriggerHandler(BaseHTTPRequestHandler):
             body = json.loads(raw) if raw.strip() else {}
         except Exception:
             self._reply(400, {"success": False, "message": "JSON inválido"})
+            return
+
+        # Encolado directo de Session-Based Ingestion (Remote Media Source -> Local HLS Storage)
+        if path == "/ingest":
+            remote_url = body.get("url")
+            session_id = body.get("session_id")
+            if not remote_url or not session_id:
+                self._reply(400, {"success": False, "message": "Los campos 'url' y 'session_id' son obligatorios."})
+                return
+
+            disk_ok, free_gb = check_disk_space(LOCAL_HLS_STORAGE_DIR)
+            if not disk_ok:
+                self._reply(507, {
+                    "success": False,
+                    "message": f"Espacio insuficiente en disco ({free_gb:.2f} GB libres < {MIN_FREE_DISK_GB:.2f} GB).",
+                })
+                return
+
+            remote_ingest_queue.put({
+                "url": remote_url,
+                "session_id": session_id,
+                "title": body.get("title"),
+                "multi_bitrate": body.get("multi_bitrate", True),
+            })
+            wakeup_event.set()
+            logger.info(f"[HTTP /ingest] Encolada ingesta remota para session={session_id}")
+            self._reply(202, {
+                "success": True,
+                "message": "Ingesta remota encolada para procesamiento HLS.",
+                "disk_free_gb": free_gb,
+            })
             return
 
         # Disparo inmediato: compatible con /trigger y /jobs
@@ -337,6 +674,22 @@ def run_daemon_loop(run_once: bool = False):
                 except Exception as e:
                     logger.error(f"Error procesando trigger inmediato para job={urgent_ref}: {e}")
 
+            # 1b. Procesar cola de Session-Based Ingestion (/ingest)
+            while True:
+                try:
+                    ingest_job = remote_ingest_queue.get_nowait()
+                except queue.Empty:
+                    break
+                disk_ok, free_gb = check_disk_space(LOCAL_HLS_STORAGE_DIR)
+                if not disk_ok:
+                    logger.warning(
+                        f"[RemoteIngest] Espacio insuficiente ({free_gb:.2f} GB < {MIN_FREE_DISK_GB:.2f} GB). "
+                        "Re-encolando tarea para siguiente ciclo."
+                    )
+                    remote_ingest_queue.put(ingest_job)
+                    break
+                executor_pool.submit(_execute_remote_ingest_worker, ingest_job)
+
             # 2. Respaldo: recoger cualquier fila QUEUED en `download_jobs`
             try:
                 queued_jobs = get_queued_download_jobs(limit=MAX_CONCURRENT_DOWNLOADS * 2)
@@ -362,14 +715,25 @@ def run_daemon_loop(run_once: bool = False):
 
             # 4. Compatibilidad: procesar cola heredada `ott_download_tasks`
             try:
-                tasks = get_pending_tasks()
-                if tasks:
-                    logger.info(f"Encontradas {len(tasks)} tareas en ott_download_tasks.")
-                    for task in tasks:
-                        if not running:
-                            break
-                        downloader = FlixGrabDownloader(task)
-                        downloader.execute()
+                disk_ok, free_gb = check_disk_space(LOCAL_HLS_STORAGE_DIR)
+                if not disk_ok:
+                    logger.warning(
+                        f"Saltando ott_download_tasks por espacio en disco insuficiente "
+                        f"({free_gb:.2f} GB libres < {MIN_FREE_DISK_GB:.2f} GB)."
+                    )
+                else:
+                    tasks = get_pending_tasks()
+                    if tasks:
+                        logger.info(f"Encontradas {len(tasks)} tareas en ott_download_tasks.")
+                        for task in tasks:
+                            if not running:
+                                break
+                            _run_with_retries(
+                                operation_name=f"OttTask #{task.get('id')}",
+                                fn=lambda t=task: FlixGrabDownloader(t).execute(),
+                                max_retries=MAX_DOWNLOAD_RETRIES,
+                                base_delay=RETRY_BASE_DELAY_SECONDS,
+                            )
             except Exception as e:
                 logger.error(f"Error procesando ott_download_tasks: {e}")
 
