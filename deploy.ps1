@@ -39,6 +39,8 @@ $RemoteCommands = @(
     "git fetch origin $Branch",
     "git reset --hard origin/$Branch",
     "git clean -fd -e frontend/public/mpegts.js -e backend/storage/media",
+    "chmod +x ~/flixhn/scripts/convert_to_hls.sh 2>/dev/null || true",
+    "docker compose up -d --build backend flixgrab_daemon 2>/dev/null || docker-compose up -d --build backend flixgrab_daemon 2>/dev/null || true",
     "docker compose up -d 2>/dev/null || docker-compose up -d 2>/dev/null || true",
 
     # 1. Blindar contenedor Frontend (eliminar /node_modules raíz duplicado y asegurar mpegts.js)
@@ -59,7 +61,7 @@ $RemoteCommands = @(
     "docker exec flixhn_backend php artisan config:clear",
 
     # 3. Reiniciar servicios y asegurar conectividad de red con Nginx
-    "docker restart flixhn_frontend flixhn_backend",
+    "docker restart flixhn_frontend flixhn_backend flixhn_flixgrab_daemon 2>/dev/null || docker restart flixhn_frontend flixhn_backend",
     "sleep 3",
     "NET_NAME=`$(docker inspect flixhn_backend -f '{{range `$k, `$v := .NetworkSettings.Networks}}{{`$k}} {{end}}' | awk '{print `$1}')",
     "docker network connect --alias frontend `"`$NET_NAME`" flixhn_frontend 2>/dev/null || true",

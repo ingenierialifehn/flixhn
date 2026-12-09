@@ -9,9 +9,16 @@ import re
 import time
 import math
 import logging
+from http.client import IncompleteRead as HttpIncompleteRead
 import requests
 from pathlib import Path
 from typing import Dict, Any, Optional, Callable
+
+try:
+    from urllib3.exceptions import IncompleteRead as Urllib3IncompleteRead, ProtocolError as Urllib3ProtocolError
+except ImportError:
+    Urllib3IncompleteRead = HttpIncompleteRead  # type: ignore[misc,assignment]
+    Urllib3ProtocolError = ConnectionError  # type: ignore[misc,assignment]
 
 from config import (
     MEDIA_DIR,
@@ -341,7 +348,12 @@ class DownloadJobExecutor:
     actualiza el progreso real en MySQL y soporta cancelación cooperativa.
     """
 
-    def __init__(self, job: Dict[str, Any], is_cancelled_fn: Optional[Callable[[], bool]] = None):
+    def __init__(
+        self,
+        job: Dict[str, Any],
+        is_cancelled_fn: Optional[Callable[[], bool]] = None,
+        raise_on_retryable: bool = False,
+    ):
         self.job = job
         self.job_db_id = int(job["id"])
         self.job_uuid = job.get("job_id")
@@ -350,6 +362,7 @@ class DownloadJobExecutor:
         self.source_url = (job.get("source_url") or "").strip()
         self.metadata = job.get("metadata") or {}
         self.is_cancelled_fn = is_cancelled_fn or (lambda: False)
+        self.raise_on_retryable = raise_on_retryable
 
     def resolve_target_path(self) -> Path:
         raw_path = (self.job.get("storage_path") or "").strip()
@@ -379,17 +392,46 @@ class DownloadJobExecutor:
             return False
 
         try:
+            existing_bytes = part_path.stat().st_size if part_path.exists() else 0
+            headers = {"User-Agent": "FlixGrab/4.0 (OTT-Sync-Official)"}
+            if existing_bytes > 0:
+                headers["Range"] = f"bytes={existing_bytes}-"
+                logger.info(
+                    f"[DownloadJob #{self.job_db_id}] Reanudando flujo parcial desde byte {existing_bytes}"
+                )
+
             response = requests.get(
                 self.source_url,
                 stream=True,
                 timeout=(15, 60),
-                headers={"User-Agent": "FlixGrab/4.0 (OTT-Sync-Official)"},
+                headers=headers,
             )
+
+            if response.status_code == 416 and existing_bytes > 0:
+                logger.warning(f"[DownloadJob #{self.job_db_id}] HTTP 416 en reanudación; reiniciando archivo parcial.")
+                part_path.unlink(missing_ok=True)
+                existing_bytes = 0
+                headers.pop("Range", None)
+                response = requests.get(
+                    self.source_url,
+                    stream=True,
+                    timeout=(15, 60),
+                    headers=headers,
+                )
+
+            if response.status_code in (429, 500, 502, 503, 504) and self.raise_on_retryable:
+                raise requests.exceptions.ConnectionError(
+                    f"Error transitorio HTTP {response.status_code} desde {self.source_url}"
+                )
 
             if response.status_code not in (200, 206):
                 msg = f"El servidor origen respondió HTTP {response.status_code}."
                 mark_download_job_failed(self.job_db_id, msg)
                 return False
+
+            resuming = response.status_code == 206 and existing_bytes > 0
+            if not resuming:
+                existing_bytes = 0
 
             content_type = (response.headers.get("content-type") or "").lower()
             if "text/html" in content_type:
@@ -401,12 +443,14 @@ class DownloadJobExecutor:
                 return False
 
             total_header = response.headers.get("content-length")
-            total_bytes = int(total_header) if total_header and total_header.isdigit() else 0
-            downloaded_bytes = 0
+            remaining_header_bytes = int(total_header) if total_header and total_header.isdigit() else 0
+            total_bytes = (existing_bytes + remaining_header_bytes) if remaining_header_bytes > 0 else 0
+            downloaded_bytes = existing_bytes
             start_time = time.time()
             last_update = 0.0
 
-            with open(part_path, "wb") as fh:
+            open_mode = "ab" if resuming else "wb"
+            with open(part_path, open_mode) as fh:
                 for chunk in response.iter_content(chunk_size=CHUNK_SIZE_BYTES):
                     if self.is_cancelled_fn():
                         logger.info(f"[DownloadJob #{self.job_db_id}] Cancelado durante la descarga.")
@@ -489,6 +533,26 @@ class DownloadJobExecutor:
             )
             logger.info(f"[DownloadJob #{self.job_db_id}] COMPLETADO: {target_path} ({format_bytes(final_size)})")
             return True
+        except (
+            HttpIncompleteRead,
+            Urllib3IncompleteRead,
+            Urllib3ProtocolError,
+            requests.exceptions.ChunkedEncodingError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            ConnectionError,
+            TimeoutError,
+        ) as net_err:
+            partial_size = part_path.stat().st_size if part_path.exists() else 0
+            logger.warning(
+                f"[DownloadJob #{self.job_db_id}] Error de red ({type(net_err).__name__}) "
+                f"con flujo parcial preservado ({partial_size} bytes): {net_err}"
+            )
+            if self.raise_on_retryable:
+                raise
+            part_path.unlink(missing_ok=True)
+            mark_download_job_failed(self.job_db_id, str(net_err))
+            return False
         except Exception as e:
             part_path.unlink(missing_ok=True)
             logger.error(f"[DownloadJob #{self.job_db_id}] Error de descarga: {e}")

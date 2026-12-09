@@ -66,6 +66,7 @@ from db import (
     get_download_job,
     claim_download_job,
     mark_download_job_cancelled,
+    mark_download_job_failed,
     get_connection,
 )
 from downloader import FlixGrabDownloader, DownloadJobExecutor
@@ -156,6 +157,7 @@ class RetryableJob:
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     next_run_at: float = field(default_factory=time.time)
     last_error: Optional[str] = None
+    work_dir: Optional[str] = None
     attempt_logs: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -258,6 +260,9 @@ class ResilientJobQueue:
 
         if not retryable or (job.attempt + 1) >= job.max_retries:
             job.status = "failed"
+            if job.work_dir:
+                shutil.rmtree(job.work_dir, ignore_errors=True)
+                job.work_dir = None
             with self._lock:
                 self._failed.append({
                     "task_id": job.task_id,
@@ -297,6 +302,9 @@ class ResilientJobQueue:
     def mark_completed(self, job: RetryableJob, result: dict[str, Any], attempt_record: dict[str, Any]) -> None:
         job.attempt_logs.append(attempt_record)
         job.status = "completed"
+        if job.work_dir:
+            shutil.rmtree(job.work_dir, ignore_errors=True)
+            job.work_dir = None
         with self._lock:
             self._in_progress.pop(job.task_id, None)
             self._completed.append({
@@ -765,17 +773,72 @@ def _validate_local_hls_dir(hls_dir: Path, multi_bitrate: bool) -> str:
     return "index.m3u8"
 
 
+def _prepare_cookie_file(
+    work_dir: Path,
+    session_id: str = "",
+    cookies: Any = None,
+    op_tag: str = "RemoteIngest",
+    max_retries: int = MAX_DOWNLOAD_RETRIES,
+    base_delay: float = RETRY_BASE_DELAY_SECONDS,
+) -> Optional[Path]:
+    """Prepara el archivo Netscape de cookies desde auth-worker (session_id) o payload directo."""
+    cookie_file = work_dir / "cookies.txt"
+
+    if cookies:
+        if isinstance(cookies, str):
+            trimmed = cookies.strip()
+            if not trimmed:
+                return None
+            existing = Path(trimmed)
+            if existing.is_file():
+                return existing
+            try:
+                parsed = json.loads(trimmed)
+                if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
+                    _write_netscape_cookies(parsed["cookies"], cookie_file)
+                    return cookie_file
+                if isinstance(parsed, list):
+                    _write_netscape_cookies(parsed, cookie_file)
+                    return cookie_file
+            except json.JSONDecodeError:
+                pass
+            cookie_file.write_text(trimmed + "\n", encoding="utf-8")
+            try:
+                os.chmod(cookie_file, 0o600)
+            except OSError:
+                pass
+            return cookie_file
+
+        if isinstance(cookies, list):
+            _write_netscape_cookies(cookies, cookie_file)
+            return cookie_file
+
+    if session_id:
+        fetched = _run_with_retries(
+            f"{op_tag}:AuthWorker:{session_id}",
+            lambda: _fetch_session_cookies(session_id),
+            max_retries=max(1, max_retries),
+            base_delay=base_delay,
+        )
+        _write_netscape_cookies(fetched, cookie_file)
+        return cookie_file
+
+    return None
+
+
 def _build_ytdlp_command(
     url: str,
-    cookie_file: Path,
+    cookie_file: Optional[Path],
     output_mp4: Path,
     limit_rate: Optional[str] = None,
 ) -> list[str]:
     """Construye el comando yt-dlp con flags de resiliencia, reanudación parcial y límite de velocidad opcional."""
     source_retry_flag = _resolve_ytdlp_source_retry_flag()
-    cmd = [
-        YTDLP_BINARY,
-        "--cookies", str(cookie_file),
+    cmd = [YTDLP_BINARY]
+    if cookie_file is not None:
+        cmd.extend(["--cookies", str(cookie_file)])
+
+    cmd.extend([
         "--no-playlist",
         "--no-progress",
         "--newline",
@@ -789,7 +852,7 @@ def _build_ytdlp_command(
         "--concurrent-fragments", "4",
         "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
         "--merge-output-format", "mp4",
-    ]
+    ])
 
     effective_rate = (limit_rate or "").strip() or YTDLP_LIMIT_RATE
     if effective_rate:
@@ -799,11 +862,16 @@ def _build_ytdlp_command(
     return cmd
 
 
-def execute_remote_media_ingestion(job: dict[str, Any], task_id: Optional[str] = None) -> dict[str, Any]:
+def execute_remote_media_ingestion(
+    job: dict[str, Any],
+    task_id: Optional[str] = None,
+    work_dir_override: Optional[Path] = None,
+    manage_retries: bool = True,
+) -> dict[str, Any]:
     """
     Ejecuta un pipeline completo y resiliente de Session-Based Ingestion (OTT Provider Agnostic):
     1. Verifica espacio libre en disco.
-    2. Obtiene cookies desde auth-worker con reintentos automáticos.
+    2. Obtiene cookies desde auth-worker (si session_id) o usa cookies directas / URL tokenizada.
     3. Descarga el Remote Media Source a un MP4 temporal con yt-dlp (--retries, --fragment-retries,
        --limit-rate opcional y recuperación de flujo parcial ante IncompleteRead).
     4. Valida integridad del MP4 con ffprobe antes de convertir.
@@ -812,6 +880,7 @@ def execute_remote_media_ingestion(job: dict[str, Any], task_id: Optional[str] =
     """
     url = str(job.get("url") or "").strip()
     session_id = str(job.get("session_id") or "").strip()
+    direct_cookies = job.get("cookies")
     title = str(job.get("title") or "").strip() or f"media-{int(time.time())}"
     multi_bitrate = bool(job.get("multi_bitrate", True))
     limit_rate = str(job.get("limit_rate") or "").strip() or YTDLP_LIMIT_RATE
@@ -819,8 +888,6 @@ def execute_remote_media_ingestion(job: dict[str, Any], task_id: Optional[str] =
 
     if not url.startswith(("http://", "https://")):
         raise ValueError("URL de Remote Media Source inválida.")
-    if not session_id:
-        raise ValueError("session_id es obligatorio para Session-Based Ingestion.")
 
     has_space, free_gb = check_disk_space(LOCAL_HLS_STORAGE_DIR)
     if not has_space:
@@ -830,66 +897,81 @@ def execute_remote_media_ingestion(job: dict[str, Any], task_id: Optional[str] =
         )
 
     slug = _sanitize_slug(title)
-    work_dir = Path(tempfile.mkdtemp(prefix="flixhn_ingest_"))
-    cookie_file = work_dir / "cookies.txt"
+    owns_work_dir = work_dir_override is None
+    work_dir = Path(work_dir_override) if work_dir_override is not None else Path(tempfile.mkdtemp(prefix="flixhn_ingest_"))
+    work_dir.mkdir(parents=True, exist_ok=True)
     temp_mp4 = work_dir / "source.mp4"
     temp_hls_dir = work_dir / "hls"
+    if temp_hls_dir.exists():
+        shutil.rmtree(temp_hls_dir, ignore_errors=True)
     temp_hls_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         logger.info(
-            f"[{op_tag}] Iniciando ingesta para '{title}' | session={session_id} | "
-            f"libre={free_gb:.2f} GB | limit_rate={limit_rate or 'unlimited'} | multi_bitrate={multi_bitrate}"
+            f"[{op_tag}] Iniciando ingesta para '{title}' | session={session_id or 'none'} | "
+            f"has_direct_cookies={bool(direct_cookies)} | libre={free_gb:.2f} GB | "
+            f"limit_rate={limit_rate or 'unlimited'} | multi_bitrate={multi_bitrate} | "
+            f"manage_retries={manage_retries}"
         )
 
-        cookies = _run_with_retries(
-            f"{op_tag}:AuthWorker:{session_id}",
-            lambda: _fetch_session_cookies(session_id),
-            max_retries=MAX_DOWNLOAD_RETRIES,
+        cookie_file = _prepare_cookie_file(
+            work_dir=work_dir,
+            session_id=session_id,
+            cookies=direct_cookies,
+            op_tag=op_tag,
+            max_retries=MAX_DOWNLOAD_RETRIES if manage_retries else 1,
             base_delay=RETRY_BASE_DELAY_SECONDS,
         )
-        _write_netscape_cookies(cookies, cookie_file)
-
-        probe_info: dict[str, Any] = {}
 
         def _download_and_validate_step() -> dict[str, Any]:
             partial_bytes_before, partial_files_before = _capture_partial_stream_info(work_dir)
             cmd = _build_ytdlp_command(url, cookie_file, temp_mp4, limit_rate=limit_rate)
             logger.info(
                 f"[{op_tag}:YtDlp] Ejecutando extracción | partial_resume_bytes={partial_bytes_before} "
-                f"| partial_files={partial_files_before} | limit_rate={limit_rate or 'unlimited'}"
+                f"| partial_files={partial_files_before} | limit_rate={limit_rate or 'unlimited'} "
+                f"| retries={YTDLP_RETRIES} | fragment_retries={YTDLP_FRAGMENT_RETRIES} "
+                f"| source_retry_flag={_resolve_ytdlp_source_retry_flag()}={YTDLP_RETRY_SOURCES}"
             )
             subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=3600)
             return _validate_media_with_ffprobe(temp_mp4)
 
-        def _handle_download_retry(attempt_idx: int, exc: Exception, delay: float) -> None:
+        def _handle_download_failure(exc: Exception, attempt_label: str, next_delay: Optional[float] = None) -> None:
             stderr_text = getattr(exc, "stderr", "") or ""
             partial_bytes, partial_files = _capture_partial_stream_info(work_dir)
+            delay_note = f" tras {next_delay:.2f}s" if next_delay is not None else ""
             if isinstance(exc, MediaIntegrityError):
                 logger.warning(
-                    f"[{op_tag}:YtDlp] Archivo corrupto detectado por ffprobe en intento {attempt_idx + 1}; "
-                    f"eliminando temporales antes de reintentar en {delay:.2f}s."
+                    f"[{op_tag}:YtDlp] Archivo corrupto detectado por ffprobe ({attempt_label}); "
+                    f"eliminando temporales antes de reintentar{delay_note}."
                 )
                 _purge_staging_media(work_dir)
             elif _is_incomplete_read_error(exc, stderr_text):
                 if "http error 416" in stderr_text.lower() or "range not satisfiable" in stderr_text.lower():
                     logger.warning(
-                        f"[{op_tag}:YtDlp] IncompleteRead con HTTP 416; limpiando archivos parciales antes del reintento."
+                        f"[{op_tag}:YtDlp] IncompleteRead con HTTP 416 ({attempt_label}); "
+                        f"limpiando archivos parciales antes del reintento."
                     )
                     _purge_staging_media(work_dir)
                 else:
                     logger.warning(
-                        f"[{op_tag}:YtDlp] IncompleteRead capturado; conservando flujo parcial "
-                        f"({partial_bytes} bytes en {partial_files}) para reanudar con --continue tras {delay:.2f}s."
+                        f"[{op_tag}:YtDlp] IncompleteRead capturado ({attempt_label}); conservando flujo parcial "
+                        f"({partial_bytes} bytes en {partial_files}) para reanudar con --continue{delay_note}."
                     )
 
-        probe_info = _run_with_retries(
-            f"{op_tag}:YtDlp:{slug}",
-            _download_and_validate_step,
-            max_retries=MAX_DOWNLOAD_RETRIES,
-            base_delay=RETRY_BASE_DELAY_SECONDS,
-            on_retry_fn=_handle_download_retry,
-        )
+        if manage_retries:
+            probe_info = _run_with_retries(
+                f"{op_tag}:YtDlp:{slug}",
+                _download_and_validate_step,
+                max_retries=MAX_DOWNLOAD_RETRIES,
+                base_delay=RETRY_BASE_DELAY_SECONDS,
+                on_retry_fn=lambda idx, exc, delay: _handle_download_failure(exc, f"intento {idx + 1}", delay),
+            )
+        else:
+            try:
+                probe_info = _download_and_validate_step()
+            except Exception as exc:
+                _handle_download_failure(exc, "cola-resiliente")
+                raise
 
         logger.info(
             f"[{op_tag}] Validación ffprobe aprobada | codec={probe_info.get('video_codec')} "
@@ -942,7 +1024,8 @@ def execute_remote_media_ingestion(job: dict[str, Any], task_id: Optional[str] =
             "ffprobe": probe_info,
         }
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        if owns_work_dir:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def signal_handler(signum, frame):
@@ -992,6 +1075,7 @@ def _execute_download_job_worker(job_dict: dict):
             executor = DownloadJobExecutor(
                 job_dict,
                 is_cancelled_fn=cancel_check,
+                raise_on_retryable=True,
             )
             executor.execute()
 
@@ -1003,7 +1087,12 @@ def _execute_download_job_worker(job_dict: dict):
             is_cancelled_fn=cancel_check,
         )
     except Exception as exc:
-        logger.error(f"Error inesperado ejecutando DownloadJob #{job_db_id}: {_extract_error_text(exc)}")
+        err_msg = _extract_error_text(exc)
+        logger.error(f"Error definitivo ejecutando DownloadJob #{job_db_id} tras reintentos: {err_msg}")
+        try:
+            mark_download_job_failed(job_db_id, err_msg[:1000])
+        except Exception as db_err:
+            logger.warning(f"No se pudo marcar DownloadJob #{job_db_id} como FAILED: {db_err}")
     finally:
         _clear_cancelled(job_db_id, job_uuid)
         with active_futures_lock:
@@ -1037,15 +1126,23 @@ def _submit_download_job(executor_pool: ThreadPoolExecutor, job_ref: Any) -> boo
 
 
 def _execute_queued_ingest_worker(task: RetryableJob):
-    """Ejecuta un trabajo de la cola ResilientJobQueue registrando métricas y reintentos automáticos."""
+    """Ejecuta un trabajo de la cola ResilientJobQueue preservando parciales y reintentos automáticos."""
     title = task.payload.get("title") or task.payload.get("url")
     started = time.time()
+    if not task.work_dir:
+        task.work_dir = tempfile.mkdtemp(prefix=f"flixhn_q_{task.task_id}_")
+
     logger.info(
         f"[JobQueue] Ejecutando task_id={task.task_id} '{title}' "
-        f"(intento de cola {task.attempt + 1}/{task.max_retries})"
+        f"(intento {task.attempt + 1}/{task.max_retries}) | work_dir={task.work_dir}"
     )
     try:
-        result = execute_remote_media_ingestion(task.payload, task_id=task.task_id)
+        result = execute_remote_media_ingestion(
+            task.payload,
+            task_id=task.task_id,
+            work_dir_override=Path(task.work_dir),
+            manage_retries=False,
+        )
         elapsed = round(time.time() - started, 2)
         resilient_ingest_queue.mark_completed(
             task,
@@ -1147,8 +1244,9 @@ class ImmediateTriggerHandler(BaseHTTPRequestHandler):
         if path == "/ingest":
             remote_url = body.get("url")
             session_id = body.get("session_id")
-            if not remote_url or not session_id:
-                self._reply(400, {"success": False, "message": "Los campos 'url' y 'session_id' son obligatorios."})
+            cookies = body.get("cookies")
+            if not remote_url:
+                self._reply(400, {"success": False, "message": "El campo 'url' es obligatorio."})
                 return
 
             disk_ok, free_gb = check_disk_space(LOCAL_HLS_STORAGE_DIR)
@@ -1165,7 +1263,8 @@ class ImmediateTriggerHandler(BaseHTTPRequestHandler):
                 job_type="remote_ingest",
                 payload={
                     "url": remote_url,
-                    "session_id": session_id,
+                    "session_id": session_id or "",
+                    "cookies": cookies,
                     "title": body.get("title"),
                     "multi_bitrate": body.get("multi_bitrate", True),
                     "limit_rate": body.get("limit_rate") or YTDLP_LIMIT_RATE,
@@ -1526,9 +1625,19 @@ def print_status():
 
 
 def main():
+    global YTDLP_LIMIT_RATE
     parser = argparse.ArgumentParser(description="FlixGrab OTT Background Daemon Manager")
     parser.add_argument("action", choices=["run", "start", "stop", "status", "restart", "run-once"], help="Acción a realizar")
+    parser.add_argument(
+        "--limit-rate",
+        dest="limit_rate",
+        default=None,
+        help="Límite opcional de velocidad para yt-dlp (ej. 5M, 2.5M) para evitar saturar la red del ISP.",
+    )
     args = parser.parse_args()
+
+    if args.limit_rate:
+        YTDLP_LIMIT_RATE = args.limit_rate.strip() or None
 
     if args.action == "run":
         run_daemon_loop(run_once=False)

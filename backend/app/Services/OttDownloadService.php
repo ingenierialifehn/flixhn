@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use RuntimeException;
+use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
 use Throwable;
 
@@ -156,26 +157,36 @@ class OttDownloadService
 
                 $stdoutBuffer = '';
                 $stderrBuffer = '';
+                $timedOut = false;
+                $processExceptionMessage = null;
 
                 $process = new Process($command);
                 $process->setTimeout($this->downloadTimeoutSeconds);
-                $process->run(function (string $type, string $chunk) use (&$stdoutBuffer, &$stderrBuffer): void {
-                    if ($type === Process::ERR) {
-                        $stderrBuffer .= $chunk;
-                        if (strlen($stderrBuffer) > 65536) {
-                            $stderrBuffer = substr($stderrBuffer, -65536);
+
+                try {
+                    $process->run(function (string $type, string $chunk) use (&$stdoutBuffer, &$stderrBuffer): void {
+                        if ($type === Process::ERR) {
+                            $stderrBuffer .= $chunk;
+                            if (strlen($stderrBuffer) > 65536) {
+                                $stderrBuffer = substr($stderrBuffer, -65536);
+                            }
+                        } else {
+                            $stdoutBuffer .= $chunk;
+                            if (strlen($stdoutBuffer) > 65536) {
+                                $stdoutBuffer = substr($stdoutBuffer, -65536);
+                            }
                         }
-                    } else {
-                        $stdoutBuffer .= $chunk;
-                        if (strlen($stdoutBuffer) > 65536) {
-                            $stdoutBuffer = substr($stdoutBuffer, -65536);
-                        }
-                    }
-                });
+                    });
+                } catch (ProcessTimedOutException $timeoutException) {
+                    $timedOut = true;
+                    $processExceptionMessage = 'TimeoutError: ' . $timeoutException->getMessage();
+                } catch (Throwable $processException) {
+                    $processExceptionMessage = get_class($processException) . ': ' . $processException->getMessage();
+                }
 
                 $elapsedSeconds = round(microtime(true) - $attemptStart, 2);
 
-                if ($process->isSuccessful()) {
+                if (!$timedOut && $processExceptionMessage === null && $process->isSuccessful()) {
                     try {
                         $probeResult = $this->validateDownloadedFileWithFfprobe($stagingMp4);
                         $successfulAttempt = $attempt;
@@ -210,13 +221,17 @@ class OttDownloadService
                     }
                 }
 
-                $combinedError = trim($stderrBuffer . "\n" . $stdoutBuffer);
+                $combinedError = trim(implode("\n", array_filter([
+                    $processExceptionMessage,
+                    $stderrBuffer,
+                    $stdoutBuffer,
+                ])));
                 $lastError = $combinedError !== ''
                     ? $this->summarizeProcessOutput($combinedError)
-                    : sprintf('yt-dlp exited with code %d', (int) $process->getExitCode());
+                    : sprintf('yt-dlp exited with code %d', (int) ($process->getExitCode() ?? -1));
 
                 $isIncompleteRead = $this->isIncompleteReadError($combinedError);
-                $isRetryable = $isIncompleteRead || $this->isRetryableNetworkError($combinedError);
+                $isRetryable = $timedOut || $isIncompleteRead || $this->isRetryableNetworkError($combinedError);
                 $postPartialState = $this->capturePartialStreamState($workDir, $stagingMp4);
 
                 if ($isIncompleteRead) {
@@ -350,7 +365,10 @@ class OttDownloadService
             // 4. Transcode validated MP4 into multi-bitrate HLS (written to temp first)
             $hlsManifestInfo = $this->transcodeToHls($tempMp4, $tempHlsDir, $multiBitrate);
 
-            // 5. Publish validated HLS output to Local HLS Storage (/var/www/html/storage/media/{title}/)
+            // 4b. Validate generated HLS playlists and segments before publishing
+            $this->validateHlsDirectory($tempHlsDir, $hlsManifestInfo['multi_bitrate']);
+
+            // 5. Publish validated HLS output atomically to Local HLS Storage (/var/www/html/storage/media/{title}/)
             $finalDir = $this->publishToLocalHlsStorage($tempHlsDir, $safeTitleSlug);
 
             $totalBytes = $this->calculateDirectorySize($finalDir);
@@ -1160,8 +1178,68 @@ class OttDownloadService
     }
 
     /**
-     * Moves generated HLS files into /var/www/html/storage/media/{title}/ safely,
-     * supporting cross-filesystem Docker volume mounts.
+     * Validates generated HLS playlists (.m3u8) and non-empty transport segments (.ts)
+     * before publishing into the public catalog.
+     */
+    protected function validateHlsDirectory(string $hlsDir, bool $multiBitrate): void
+    {
+        if ($multiBitrate) {
+            $master = $hlsDir . DIRECTORY_SEPARATOR . 'master.m3u8';
+            if (!is_file($master) || filesize($master) === 0) {
+                throw new RuntimeException("HLS validation failed: missing or empty master playlist '{$master}'.");
+            }
+            $masterContent = (string) file_get_contents($master);
+            if (!str_contains($masterContent, '#EXTM3U') || !str_contains($masterContent, '#EXT-X-STREAM-INF')) {
+                throw new RuntimeException("HLS validation failed: malformed master playlist '{$master}'.");
+            }
+
+            foreach (['v0', 'v1', 'v2'] as $variant) {
+                $this->validateVariantPlaylist($hlsDir . DIRECTORY_SEPARATOR . $variant . DIRECTORY_SEPARATOR . 'index.m3u8');
+            }
+
+            return;
+        }
+
+        $this->validateVariantPlaylist($hlsDir . DIRECTORY_SEPARATOR . 'index.m3u8');
+    }
+
+    /**
+     * Validates an individual HLS variant playlist and all referenced .ts segments.
+     */
+    protected function validateVariantPlaylist(string $playlistPath): void
+    {
+        if (!is_file($playlistPath) || filesize($playlistPath) === 0) {
+            throw new RuntimeException("HLS validation failed: missing or empty playlist '{$playlistPath}'.");
+        }
+
+        $content = (string) file_get_contents($playlistPath);
+        if (!str_contains($content, '#EXTM3U') || !str_contains($content, '#EXT-X-ENDLIST')) {
+            throw new RuntimeException("HLS validation failed: incomplete playlist (missing #EXTM3U/#EXT-X-ENDLIST) in '{$playlistPath}'.");
+        }
+
+        $baseDir = dirname($playlistPath);
+        $segmentCount = 0;
+        $lines = preg_split('/\r\n|\r|\n/', $content) ?: [];
+        foreach ($lines as $line) {
+            $trimmed = trim($line);
+            if ($trimmed === '' || str_starts_with($trimmed, '#')) {
+                continue;
+            }
+            $segPath = $baseDir . DIRECTORY_SEPARATOR . $trimmed;
+            if (!is_file($segPath) || (filesize($segPath) ?: 0) === 0) {
+                throw new RuntimeException("HLS validation failed: missing or empty segment '{$segPath}'.");
+            }
+            $segmentCount++;
+        }
+
+        if ($segmentCount < 1) {
+            throw new RuntimeException("HLS validation failed: zero segments referenced in '{$playlistPath}'.");
+        }
+    }
+
+    /**
+     * Moves generated HLS files into /var/www/html/storage/media/{title}/ atomically,
+     * with backup/rollback protection and support for cross-filesystem Docker volume mounts.
      */
     protected function publishToLocalHlsStorage(string $sourceHlsDir, string $safeTitleSlug): string
     {
@@ -1170,24 +1248,45 @@ class OttDownloadService
         }
 
         $targetDir = $this->mediaStorageRoot . DIRECTORY_SEPARATOR . $safeTitleSlug;
-        $stagingDir = $this->mediaStorageRoot . DIRECTORY_SEPARATOR . '.staging_' . $safeTitleSlug . '_' . Str::random(6);
+        $suffix = Str::random(6);
+        $stagingDir = $this->mediaStorageRoot . DIRECTORY_SEPARATOR . '.staging_' . $safeTitleSlug . '_' . $suffix;
+        $backupDir = $this->mediaStorageRoot . DIRECTORY_SEPARATOR . '.backup_' . $safeTitleSlug . '_' . $suffix;
 
-        // Copy into same filesystem staging directory first to allow atomic rename
+        // Copy into same-filesystem staging directory first so final rename is atomic
         if (!File::copyDirectory($sourceHlsDir, $stagingDir)) {
+            File::deleteDirectory($stagingDir);
             throw new RuntimeException("Failed to stage HLS assets into Local HLS Storage: {$stagingDir}");
         }
 
-        if (is_dir($targetDir)) {
-            File::deleteDirectory($targetDir);
-        }
-
-        if (!@rename($stagingDir, $targetDir)) {
-            // Fallback if rename is restricted by bind mount permissions
-            if (!File::copyDirectory($stagingDir, $targetDir)) {
-                File::deleteDirectory($stagingDir);
-                throw new RuntimeException("Failed to publish HLS directory to {$targetDir}");
+        $movedExistingToBackup = false;
+        try {
+            if (is_dir($targetDir)) {
+                if (@rename($targetDir, $backupDir)) {
+                    $movedExistingToBackup = true;
+                } else {
+                    File::deleteDirectory($targetDir);
+                }
             }
-            File::deleteDirectory($stagingDir);
+
+            if (!@rename($stagingDir, $targetDir)) {
+                // Fallback if rename is restricted by bind-mount permissions
+                if (!File::copyDirectory($stagingDir, $targetDir)) {
+                    throw new RuntimeException("Failed to publish HLS directory to {$targetDir}");
+                }
+                File::deleteDirectory($stagingDir);
+            }
+
+            if ($movedExistingToBackup && is_dir($backupDir)) {
+                File::deleteDirectory($backupDir);
+            }
+        } catch (Throwable $e) {
+            if (is_dir($stagingDir)) {
+                File::deleteDirectory($stagingDir);
+            }
+            if ($movedExistingToBackup && is_dir($backupDir) && !is_dir($targetDir)) {
+                @rename($backupDir, $targetDir);
+            }
+            throw $e;
         }
 
         return $targetDir;

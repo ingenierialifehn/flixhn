@@ -288,8 +288,10 @@ else
         -c:v libx264 \
         -preset "${PRESET}" \
         -c:a aac \
+        -b:a 128k \
         -hls_time "${HLS_TIME}" \
         -hls_list_size 0 \
+        -hls_flags independent_segments \
         -hls_segment_filename "${TEMP_HLS_DIR}/segment_%05d.ts" \
         -f hls \
         "${TEMP_HLS_DIR}/index.m3u8"
