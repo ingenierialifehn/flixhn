@@ -10,7 +10,7 @@ Uso CLI:
     python3 video_downloader.py "https://example.com/playlist.m3u8" "Mi Película 2026"
 """
 
-from __future__ import annotations
+# from __future__ import annotations
 
 import argparse
 import json
@@ -22,7 +22,7 @@ import subprocess
 import sys
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urlparse
 
 # Configuración de Local Storage
@@ -188,7 +188,7 @@ def ingest_media_stream(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            universal_newlines=True,
             check=True,
         )
 
@@ -316,7 +316,7 @@ def start_background_ingestion(
         }
 
 
-def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="FlixHn Offline Media Ingestion Worker (HLS/M3U8 -> MP4 Local Storage)"
     )
@@ -367,7 +367,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return args
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     args = _parse_args(argv)
 
     if args.background:
