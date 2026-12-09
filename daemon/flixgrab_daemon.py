@@ -92,18 +92,30 @@ active_futures_lock = threading.Lock()
 active_job_ids: set = set()
 
 # Parámetros de resiliencia, límite de velocidad y Session-Based Ingestion
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
 MIN_FREE_DISK_GB = float(os.getenv("MIN_FREE_DISK_GB", "2.0"))
 MAX_DOWNLOAD_RETRIES = max(1, int(os.getenv("MAX_DOWNLOAD_RETRIES", "3")))
 RETRY_BASE_DELAY_SECONDS = max(0.5, float(os.getenv("RETRY_BASE_DELAY_SECONDS", "5.0")))
 RETRY_MAX_DELAY_SECONDS = max(RETRY_BASE_DELAY_SECONDS, float(os.getenv("RETRY_MAX_DELAY_SECONDS", "120.0")))
-YTDLP_RETRIES = max(1, int(os.getenv("YTDLP_RETRIES", "3")))
-YTDLP_FRAGMENT_RETRIES = max(1, int(os.getenv("YTDLP_FRAGMENT_RETRIES", "3")))
-YTDLP_RETRY_SOURCES = max(1, int(os.getenv("YTDLP_RETRY_SOURCES", "3")))
+YTDLP_USER_AGENT = os.getenv("YTDLP_USER_AGENT", DEFAULT_USER_AGENT).strip() or DEFAULT_USER_AGENT
+YTDLP_RETRIES = max(5, int(os.getenv("YTDLP_RETRIES", "5")))
+YTDLP_FRAGMENT_RETRIES = max(10, int(os.getenv("YTDLP_FRAGMENT_RETRIES", "10")))
+YTDLP_RETRY_SOURCES = max(3, int(os.getenv("YTDLP_RETRY_SOURCES", "3")))
+YTDLP_SOCKET_TIMEOUT = max(60, int(os.getenv("YTDLP_SOCKET_TIMEOUT", "60")))
+YTDLP_NO_CHECK_CERTIFICATE = os.getenv("YTDLP_NO_CHECK_CERTIFICATE", "true").strip().lower() not in ("0", "false", "no")
 YTDLP_LIMIT_RATE: Optional[str] = os.getenv("YTDLP_LIMIT_RATE", "").strip() or None
 
 AUTH_WORKER_URL = os.getenv("AUTH_WORKER_URL", "http://auth_worker:4000").rstrip("/")
 LOCAL_HLS_STORAGE_DIR = Path(os.getenv("LOCAL_HLS_STORAGE_DIR", str(MEDIA_DIR)))
 YTDLP_BINARY = os.getenv("YTDLP_PATH", "yt-dlp")
+CURL_BINARY = os.getenv("CURL_PATH", "curl")
+CURL_CONNECT_TIMEOUT = max(60, int(os.getenv("CURL_CONNECT_TIMEOUT", str(YTDLP_SOCKET_TIMEOUT))))
+CURL_MAX_TIME = max(300, int(os.getenv("CURL_MAX_TIME", "3600")))
+CURL_RETRIES = max(5, int(os.getenv("CURL_RETRIES", str(YTDLP_RETRIES))))
 FFMPEG_BINARY = os.getenv("FFMPEG_PATH", "ffmpeg")
 FFPROBE_BINARY = os.getenv("FFPROBE_PATH", "ffprobe")
 HLS_CONVERTER_SCRIPT = Path(
@@ -585,18 +597,227 @@ def _validate_media_with_ffprobe(media_path: Path) -> dict[str, Any]:
     }
 
 
+def _get_ytdlp_resilience_flags(user_agent: Optional[str] = None) -> list[str]:
+    """
+    Construye el conjunto estándar de flags de resiliencia para yt-dlp:
+    User-Agent moderno, reintentos de fragmentos HLS (10), reintentos generales (5),
+    socket-timeout extendido (60s), --no-check-certificate y --continue.
+    """
+    source_retry_flag = _resolve_ytdlp_source_retry_flag()
+    effective_ua = (user_agent or "").strip() or YTDLP_USER_AGENT
+    flags = [
+        "--user-agent", effective_ua,
+        "--no-playlist",
+        "--no-progress",
+        "--newline",
+        "--continue",
+        "--part",
+        "--retries", str(YTDLP_RETRIES),
+        "--fragment-retries", str(YTDLP_FRAGMENT_RETRIES),
+        source_retry_flag, str(YTDLP_RETRY_SOURCES),
+        "--file-access-retries", "3",
+        "--socket-timeout", str(YTDLP_SOCKET_TIMEOUT),
+        "--concurrent-fragments", "4",
+    ]
+    if YTDLP_NO_CHECK_CERTIFICATE:
+        flags.append("--no-check-certificate")
+    return flags
+
+
+def _build_cookie_header(cookie_file: Optional[Path] = None, raw_cookies: Any = None) -> str:
+    """
+    Convierte cookies (archivo Netscape cookies.txt, lista JSON de cookies o texto plano)
+    en un valor de header HTTP Cookie: 'nombre1=valor1; nombre2=valor2'.
+    """
+    pairs: dict[str, str] = {}
+
+    if cookie_file is not None and cookie_file.is_file():
+        content = cookie_file.read_text(encoding="utf-8", errors="ignore")
+        for line in content.splitlines():
+            trimmed = line.strip()
+            if not trimmed:
+                continue
+            if trimmed.startswith("#HttpOnly_"):
+                trimmed = trimmed[len("#HttpOnly_"):]
+            elif trimmed.startswith("#"):
+                continue
+            parts = trimmed.split("\t")
+            if len(parts) >= 7:
+                name = parts[5].strip()
+                value = parts[6].strip()
+                if name:
+                    pairs[name] = f"{name}={value}"
+        if pairs:
+            return "; ".join(pairs.values())
+        stripped = content.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            return re.sub(r"\s+", " ", stripped)
+
+    if isinstance(raw_cookies, list):
+        for item in raw_cookies:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+                value = str(item.get("value") or "").strip()
+                if name:
+                    pairs[name] = f"{name}={value}"
+        if pairs:
+            return "; ".join(pairs.values())
+    elif isinstance(raw_cookies, str):
+        trimmed = raw_cookies.strip()
+        if trimmed:
+            try:
+                parsed = json.loads(trimmed)
+                if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
+                    return _build_cookie_header(raw_cookies=parsed["cookies"])
+                if isinstance(parsed, list):
+                    return _build_cookie_header(raw_cookies=parsed)
+            except json.JSONDecodeError:
+                if "=" in trimmed and not trimmed.startswith("#"):
+                    return re.sub(r"\s+", " ", trimmed)
+
+    return ""
+
+
+def _build_curl_command(
+    stream_url: str,
+    output_mp4: Path,
+    cookie_header: str = "",
+    user_agent: Optional[str] = None,
+    limit_rate: Optional[str] = None,
+) -> list[str]:
+    """
+    Construye el comando curl de fallback conservando cookies y User-Agent:
+        curl -H "Cookie: $cookies" -H "User-Agent: $user_agent" -o output.mp4 "$stream_url"
+    """
+    effective_ua = (user_agent or "").strip() or YTDLP_USER_AGENT
+    cmd = [
+        CURL_BINARY,
+        "--fail",
+        "--location",
+        "--silent",
+        "--show-error",
+        "--continue-at", "-",
+        "--connect-timeout", str(CURL_CONNECT_TIMEOUT),
+        "--max-time", str(CURL_MAX_TIME),
+        "--retry", str(CURL_RETRIES),
+        "--retry-delay", "5",
+    ]
+    if YTDLP_NO_CHECK_CERTIFICATE:
+        cmd.append("--insecure")
+    if cookie_header:
+        cmd.extend(["-H", f"Cookie: {cookie_header}"])
+    if effective_ua:
+        cmd.extend(["-H", f"User-Agent: {effective_ua}"])
+
+    effective_rate = (limit_rate or "").strip() or YTDLP_LIMIT_RATE
+    if effective_rate:
+        cmd.extend(["--limit-rate", effective_rate])
+
+    cmd.extend(["-o", str(output_mp4), stream_url])
+    return cmd
+
+
+def _download_stream_with_curl_fallback(
+    stream_url: str,
+    output_mp4: Path,
+    work_dir: Path,
+    cookie_file: Optional[Path] = None,
+    raw_cookies: Any = None,
+    user_agent: Optional[str] = None,
+    limit_rate: Optional[str] = None,
+    op_tag: str = "RemoteIngest",
+) -> dict[str, Any]:
+    """
+    Fallback directo con curl tras 3 fallos consecutivos de yt-dlp.
+    Utiliza las mismas cookies y User-Agent para descargar el stream.
+    Si curl obtiene un manifiesto HLS (#EXTM3U), remuxea el stream a MP4 con ffmpeg
+    preservando los mismos headers para superar la validación ffprobe.
+    """
+    _purge_staging_media(work_dir)
+    effective_ua = (user_agent or "").strip() or YTDLP_USER_AGENT
+    cookie_header = _build_cookie_header(cookie_file=cookie_file, raw_cookies=raw_cookies)
+    curl_cmd = _build_curl_command(
+        stream_url=stream_url,
+        output_mp4=output_mp4,
+        cookie_header=cookie_header,
+        user_agent=effective_ua,
+        limit_rate=limit_rate,
+    )
+
+    logger.warning(
+        f"[{op_tag}:CurlFallback] Ejecutando descarga directa con curl "
+        f"| has_cookies={bool(cookie_header)} | timeout={CURL_CONNECT_TIMEOUT}s "
+        f"| retries={CURL_RETRIES} | url={stream_url}"
+    )
+
+    started = time.time()
+    subprocess.run(curl_cmd, check=True, capture_output=True, text=True, timeout=CURL_MAX_TIME)
+
+    if not output_mp4.exists() or output_mp4.stat().st_size == 0:
+        raise MediaIntegrityError("curl fallback generó un archivo vacío o inexistente.")
+
+    download_method = "curl_fallback"
+    with open(output_mp4, "rb") as fh:
+        head_bytes = fh.read(128).lstrip()
+
+    if head_bytes.startswith(b"#EXTM3U"):
+        logger.info(
+            f"[{op_tag}:CurlFallback] curl descargó un manifiesto HLS (#EXTM3U); "
+            f"remuxeando stream HLS a MP4 con ffmpeg usando las mismas cookies y User-Agent."
+        )
+        remuxed_mp4 = work_dir / "curl_hls_remux.mp4"
+        ffmpeg_cmd = [
+            FFMPEG_BINARY,
+            "-y",
+            "-user_agent", effective_ua,
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-rw_timeout", str(YTDLP_SOCKET_TIMEOUT * 1_000_000),
+        ]
+        if cookie_header:
+            ffmpeg_cmd.extend(["-headers", f"Cookie: {cookie_header}\r\n"])
+        ffmpeg_cmd.extend([
+            "-i", stream_url,
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(remuxed_mp4),
+        ])
+        subprocess.run(ffmpeg_cmd, check=True, capture_output=True, text=True, timeout=CURL_MAX_TIME)
+        if not remuxed_mp4.exists() or remuxed_mp4.stat().st_size == 0:
+            raise MediaIntegrityError("ffmpeg no generó un MP4 válido tras el manifiesto HLS de curl.")
+        os.replace(remuxed_mp4, output_mp4)
+        download_method = "curl_hls_ffmpeg_fallback"
+
+    probe = _validate_media_with_ffprobe(output_mp4)
+    probe["download_method"] = download_method
+    elapsed = time.time() - started
+    logger.info(
+        f"[{op_tag}:CurlFallback] Fallback completado y validado con ffprobe en {elapsed:.2f}s "
+        f"| method={download_method} | bytes={probe.get('size_bytes')}"
+    )
+    return probe
+
+
 def _run_with_retries(
     operation_name: str,
-    fn: Callable[[], Any],
+    fn: Callable[..., Any],
     max_retries: int = MAX_DOWNLOAD_RETRIES,
     base_delay: float = RETRY_BASE_DELAY_SECONDS,
     is_cancelled_fn: Optional[Callable[[], bool]] = None,
     on_retry_fn: Optional[Callable[[int, Exception, float], None]] = None,
+    ytdlp_flags: Optional[list[str]] = None,
+    pass_ytdlp_flags: bool = False,
+    fallback_fn: Optional[Callable[[Exception], Any]] = None,
+    curl_fallback_context: Optional[dict[str, Any]] = None,
 ) -> Any:
     """
-    Ejecuta una operación con reintentos automáticos, backoff exponencial con jitter
-    y logs detallados de cada intento para depuración.
+    Ejecuta una operación con reintentos automáticos, backoff exponencial con jitter,
+    flags de resiliencia de yt-dlp (--user-agent, --fragment-retries 10, --retries 5,
+    --socket-timeout 60, --no-check-certificate, --continue) y fallback automático a curl
+    cuando yt-dlp falla después de agotar los intentos (por defecto 3).
     """
+    effective_ytdlp_flags = list(ytdlp_flags) if ytdlp_flags is not None else _get_ytdlp_resilience_flags()
     last_exc: Optional[Exception] = None
 
     for attempt in range(max_retries):
@@ -607,11 +828,12 @@ def _run_with_retries(
         attempt_started = time.time()
         logger.info(
             f"[{operation_name}] [INTENTO {human_attempt}/{max_retries}] Iniciando ejecución "
-            f"(base_delay={base_delay}s)"
+            f"(base_delay={base_delay}s, ytdlp_retries={YTDLP_RETRIES}, "
+            f"fragment_retries={YTDLP_FRAGMENT_RETRIES}, socket_timeout={YTDLP_SOCKET_TIMEOUT}s)"
         )
 
         try:
-            result = fn()
+            result = fn(effective_ytdlp_flags) if pass_ytdlp_flags else fn()
             elapsed = time.time() - attempt_started
             logger.info(
                 f"[{operation_name}] [INTENTO {human_attempt}/{max_retries}] COMPLETADO exitosamente "
@@ -631,6 +853,29 @@ def _run_with_retries(
                     f"tras {elapsed:.2f}s | error_type={type(exc).__name__} | "
                     f"incomplete_read={incomplete_read} | retryable={retryable} | detalle={error_summary}"
                 )
+
+                if fallback_fn is not None or curl_fallback_context is not None:
+                    if not running or (is_cancelled_fn and is_cancelled_fn()):
+                        raise
+                    logger.warning(
+                        f"[{operation_name}] yt-dlp falló tras {human_attempt}/{max_retries} intento(s); "
+                        f"activando fallback directo con curl..."
+                    )
+                    try:
+                        if fallback_fn is not None:
+                            return fallback_fn(exc)
+                        assert curl_fallback_context is not None
+                        return _download_stream_with_curl_fallback(**curl_fallback_context)
+                    except Exception as fallback_exc:
+                        logger.error(
+                            f"[{operation_name}] Fallback con curl también falló: "
+                            f"{_extract_error_text(fallback_exc)}"
+                        )
+                        raise RuntimeError(
+                            f"yt-dlp falló tras {human_attempt}/{max_retries} intento(s) ({error_summary}); "
+                            f"fallback curl también falló: {_extract_error_text(fallback_exc)}"
+                        ) from fallback_exc
+
                 raise
 
             delay, random_jitter = compute_exponential_backoff(attempt, base_delay)
@@ -831,25 +1076,16 @@ def _build_ytdlp_command(
     cookie_file: Optional[Path],
     output_mp4: Path,
     limit_rate: Optional[str] = None,
+    resilience_flags: Optional[list[str]] = None,
 ) -> list[str]:
-    """Construye el comando yt-dlp con flags de resiliencia, reanudación parcial y límite de velocidad opcional."""
-    source_retry_flag = _resolve_ytdlp_source_retry_flag()
+    """Construye el comando yt-dlp con flags de resiliencia, User-Agent moderno, reanudación parcial y límite de velocidad opcional."""
     cmd = [YTDLP_BINARY]
     if cookie_file is not None:
         cmd.extend(["--cookies", str(cookie_file)])
 
+    flags = list(resilience_flags) if resilience_flags is not None else _get_ytdlp_resilience_flags()
+    cmd.extend(flags)
     cmd.extend([
-        "--no-playlist",
-        "--no-progress",
-        "--newline",
-        "--continue",
-        "--part",
-        "--retries", str(YTDLP_RETRIES),
-        "--fragment-retries", str(YTDLP_FRAGMENT_RETRIES),
-        source_retry_flag, str(YTDLP_RETRY_SOURCES),
-        "--file-access-retries", "3",
-        "--socket-timeout", "30",
-        "--concurrent-fragments", "4",
         "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
         "--merge-output-format", "mp4",
     ])
@@ -867,13 +1103,15 @@ def execute_remote_media_ingestion(
     task_id: Optional[str] = None,
     work_dir_override: Optional[Path] = None,
     manage_retries: bool = True,
+    is_final_attempt: bool = False,
 ) -> dict[str, Any]:
     """
     Ejecuta un pipeline completo y resiliente de Session-Based Ingestion (OTT Provider Agnostic):
     1. Verifica espacio libre en disco.
     2. Obtiene cookies desde auth-worker (si session_id) o usa cookies directas / URL tokenizada.
-    3. Descarga el Remote Media Source a un MP4 temporal con yt-dlp (--retries, --fragment-retries,
-       --limit-rate opcional y recuperación de flujo parcial ante IncompleteRead).
+    3. Descarga el Remote Media Source a un MP4 temporal con yt-dlp (--user-agent, --retries 5,
+       --fragment-retries 10, --socket-timeout 60, --no-check-certificate, --continue, --limit-rate opcional
+       y recuperación de flujo parcial ante IncompleteRead), con fallback automático a curl tras 3 fallos.
     4. Valida integridad del MP4 con ffprobe antes de convertir.
     5. Convierte el MP4 a HLS en un directorio temporal y solo mueve a /var/www/html/storage/media/{title}/
        cuando la conversión esté completa y validada.
@@ -884,6 +1122,7 @@ def execute_remote_media_ingestion(
     title = str(job.get("title") or "").strip() or f"media-{int(time.time())}"
     multi_bitrate = bool(job.get("multi_bitrate", True))
     limit_rate = str(job.get("limit_rate") or "").strip() or YTDLP_LIMIT_RATE
+    user_agent = str(job.get("user_agent") or "").strip() or YTDLP_USER_AGENT
     op_tag = f"RemoteIngest:{task_id}" if task_id else f"RemoteIngest:{_sanitize_slug(title)}"
 
     if not url.startswith(("http://", "https://")):
@@ -911,7 +1150,7 @@ def execute_remote_media_ingestion(
             f"[{op_tag}] Iniciando ingesta para '{title}' | session={session_id or 'none'} | "
             f"has_direct_cookies={bool(direct_cookies)} | libre={free_gb:.2f} GB | "
             f"limit_rate={limit_rate or 'unlimited'} | multi_bitrate={multi_bitrate} | "
-            f"manage_retries={manage_retries}"
+            f"manage_retries={manage_retries} | is_final_attempt={is_final_attempt}"
         )
 
         cookie_file = _prepare_cookie_file(
@@ -923,17 +1162,39 @@ def execute_remote_media_ingestion(
             base_delay=RETRY_BASE_DELAY_SECONDS,
         )
 
-        def _download_and_validate_step() -> dict[str, Any]:
+        resilience_flags = _get_ytdlp_resilience_flags(user_agent=user_agent)
+        curl_fallback_ctx: dict[str, Any] = {
+            "stream_url": url,
+            "output_mp4": temp_mp4,
+            "work_dir": work_dir,
+            "cookie_file": cookie_file,
+            "raw_cookies": direct_cookies,
+            "user_agent": user_agent,
+            "limit_rate": limit_rate,
+            "op_tag": op_tag,
+        }
+
+        def _download_and_validate_step(flags: Optional[list[str]] = None) -> dict[str, Any]:
             partial_bytes_before, partial_files_before = _capture_partial_stream_info(work_dir)
-            cmd = _build_ytdlp_command(url, cookie_file, temp_mp4, limit_rate=limit_rate)
+            active_flags = flags if flags is not None else resilience_flags
+            cmd = _build_ytdlp_command(
+                url,
+                cookie_file,
+                temp_mp4,
+                limit_rate=limit_rate,
+                resilience_flags=active_flags,
+            )
             logger.info(
                 f"[{op_tag}:YtDlp] Ejecutando extracción | partial_resume_bytes={partial_bytes_before} "
                 f"| partial_files={partial_files_before} | limit_rate={limit_rate or 'unlimited'} "
                 f"| retries={YTDLP_RETRIES} | fragment_retries={YTDLP_FRAGMENT_RETRIES} "
+                f"| socket_timeout={YTDLP_SOCKET_TIMEOUT}s | no_check_cert={YTDLP_NO_CHECK_CERTIFICATE} "
                 f"| source_retry_flag={_resolve_ytdlp_source_retry_flag()}={YTDLP_RETRY_SOURCES}"
             )
             subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=3600)
-            return _validate_media_with_ffprobe(temp_mp4)
+            probe = _validate_media_with_ffprobe(temp_mp4)
+            probe["download_method"] = "yt-dlp"
+            return probe
 
         def _handle_download_failure(exc: Exception, attempt_label: str, next_delay: Optional[float] = None) -> None:
             stderr_text = getattr(exc, "stderr", "") or ""
@@ -965,13 +1226,23 @@ def execute_remote_media_ingestion(
                 max_retries=MAX_DOWNLOAD_RETRIES,
                 base_delay=RETRY_BASE_DELAY_SECONDS,
                 on_retry_fn=lambda idx, exc, delay: _handle_download_failure(exc, f"intento {idx + 1}", delay),
+                ytdlp_flags=resilience_flags,
+                pass_ytdlp_flags=True,
+                curl_fallback_context=curl_fallback_ctx,
             )
         else:
             try:
-                probe_info = _download_and_validate_step()
+                probe_info = _download_and_validate_step(resilience_flags)
             except Exception as exc:
                 _handle_download_failure(exc, "cola-resiliente")
-                raise
+                if is_final_attempt or not _is_retryable_error(exc):
+                    logger.warning(
+                        f"[{op_tag}] yt-dlp agotó los intentos en cola resiliente "
+                        f"(is_final_attempt={is_final_attempt}); ejecutando fallback con curl..."
+                    )
+                    probe_info = _download_stream_with_curl_fallback(**curl_fallback_ctx)
+                else:
+                    raise
 
         logger.info(
             f"[{op_tag}] Validación ffprobe aprobada | codec={probe_info.get('video_codec')} "
@@ -1142,6 +1413,7 @@ def _execute_queued_ingest_worker(task: RetryableJob):
             task_id=task.task_id,
             work_dir_override=Path(task.work_dir),
             manage_retries=False,
+            is_final_attempt=(task.attempt + 1) >= task.max_retries,
         )
         elapsed = round(time.time() - started, 2)
         resilient_ingest_queue.mark_completed(
@@ -1201,7 +1473,13 @@ class ImmediateTriggerHandler(BaseHTTPRequestHandler):
                 "disk_space_ok": disk_ok,
                 "max_retries": MAX_DOWNLOAD_RETRIES,
                 "retry_base_delay_seconds": RETRY_BASE_DELAY_SECONDS,
+                "ytdlp_retries": YTDLP_RETRIES,
+                "ytdlp_fragment_retries": YTDLP_FRAGMENT_RETRIES,
+                "ytdlp_socket_timeout": YTDLP_SOCKET_TIMEOUT,
+                "ytdlp_no_check_certificate": YTDLP_NO_CHECK_CERTIFICATE,
+                "ytdlp_user_agent": YTDLP_USER_AGENT,
                 "ytdlp_limit_rate": YTDLP_LIMIT_RATE,
+                "curl_fallback_enabled": True,
                 "retry_queue": resilient_ingest_queue.stats(),
                 "timestamp": datetime.now().isoformat(),
             })

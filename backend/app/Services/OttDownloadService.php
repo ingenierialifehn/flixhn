@@ -26,9 +26,12 @@ use Throwable;
  */
 class OttDownloadService
 {
+    public const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
     private string $authWorkerUrl;
     private string $mediaStorageRoot;
     private string $ytDlpBinary;
+    private string $curlBinary;
     private string $ffmpegBinary;
     private string $ffprobeBinary;
     private ?string $hlsConverterScript;
@@ -42,6 +45,9 @@ class OttDownloadService
     private int $ytDlpRetries;
     private int $ytDlpFragmentRetries;
     private int $ytDlpSourceRetries;
+    private int $ytDlpSocketTimeout;
+    private bool $ytDlpNoCheckCertificate;
+    private string $ytDlpUserAgent;
     private ?string $ytDlpLimitRate;
     private ?bool $supportsRetrySourcesFlag = null;
 
@@ -66,6 +72,7 @@ class OttDownloadService
             '/\\'
         );
         $this->ytDlpBinary = $ytDlpBinary ?? (string) env('YTDLP_PATH', 'yt-dlp');
+        $this->curlBinary = (string) env('CURL_PATH', 'curl');
         $this->ffmpegBinary = $ffmpegBinary ?? (string) config('flixgrab.ffmpeg_path', 'ffmpeg');
         $this->ffprobeBinary = $ffprobeBinary ?? (string) config('flixgrab.ffprobe_path', 'ffprobe');
         $this->hlsConverterScript = $hlsConverterScript ?? $this->resolveConverterScript();
@@ -76,9 +83,17 @@ class OttDownloadService
 
         $this->maxDownloadRetries = max(1, $maxDownloadRetries ?? (int) env('OTT_MAX_RETRIES', 3));
         $this->retryBaseDelaySeconds = max(0.5, $retryBaseDelaySeconds ?? (float) env('OTT_RETRY_BASE_DELAY', 5.0));
-        $this->ytDlpRetries = max(1, (int) env('YTDLP_RETRIES', 3));
-        $this->ytDlpFragmentRetries = max(1, (int) env('YTDLP_FRAGMENT_RETRIES', 3));
-        $this->ytDlpSourceRetries = max(1, (int) env('YTDLP_RETRY_SOURCES', 3));
+        $this->ytDlpRetries = max(5, (int) env('YTDLP_RETRIES', 5));
+        $this->ytDlpFragmentRetries = max(10, (int) env('YTDLP_FRAGMENT_RETRIES', 10));
+        $this->ytDlpSourceRetries = max(3, (int) env('YTDLP_RETRY_SOURCES', 3));
+        $this->ytDlpSocketTimeout = max(60, (int) env('YTDLP_SOCKET_TIMEOUT', 60));
+        $this->ytDlpNoCheckCertificate = filter_var(
+            env('YTDLP_NO_CHECK_CERTIFICATE', true),
+            FILTER_VALIDATE_BOOLEAN
+        );
+
+        $configuredUserAgent = trim((string) env('YTDLP_USER_AGENT', self::DEFAULT_USER_AGENT));
+        $this->ytDlpUserAgent = $configuredUserAgent !== '' ? $configuredUserAgent : self::DEFAULT_USER_AGENT;
 
         $configuredLimitRate = $ytDlpLimitRate ?? (string) env('YTDLP_LIMIT_RATE', '');
         $this->ytDlpLimitRate = trim($configuredLimitRate) !== '' ? trim($configuredLimitRate) : null;
@@ -122,15 +137,20 @@ class OttDownloadService
         $lastError = 'Unknown yt-dlp download error';
         $probeResult = null;
         $successfulAttempt = 0;
+        $downloadMethod = 'yt-dlp';
+        $ytDlpExhausted = false;
 
         Log::info('[OttDownloadService] Starting resilient downloadRemoteStream', [
             'job_uuid' => $jobUuid,
             'url' => $url,
             'has_cookies' => $cookieContext['path'] !== null,
             'max_retries' => $this->maxDownloadRetries,
+            'user_agent' => $this->ytDlpUserAgent,
             'yt_dlp_retries' => $this->ytDlpRetries,
             'yt_dlp_fragment_retries' => $this->ytDlpFragmentRetries,
             'yt_dlp_source_retries' => $this->ytDlpSourceRetries,
+            'yt_dlp_socket_timeout' => $this->ytDlpSocketTimeout,
+            'yt_dlp_no_check_certificate' => $this->ytDlpNoCheckCertificate,
             'limit_rate' => $effectiveLimitRate,
         ]);
 
@@ -213,7 +233,8 @@ class OttDownloadService
                         $this->purgeStagingMediaFiles($workDir, $stagingMp4);
 
                         if ($attempt >= $this->maxDownloadRetries) {
-                            throw new RuntimeException($lastError, 0, $validationError);
+                            $ytDlpExhausted = true;
+                            break;
                         }
 
                         $this->sleepWithExponentialBackoff($attempt, $jobUuid, 'IntegrityValidationError');
@@ -270,13 +291,42 @@ class OttDownloadService
                 }
 
                 if (!$isRetryable || $attempt >= $this->maxDownloadRetries) {
-                    throw new RuntimeException(
-                        "yt-dlp failed to ingest Remote Media Source after {$attempt}/{$this->maxDownloadRetries} attempt(s): {$lastError}"
-                    );
+                    $ytDlpExhausted = true;
+                    break;
                 }
 
                 $errorLabel = $isIncompleteRead ? 'IncompleteRead' : 'NetworkError';
                 $this->sleepWithExponentialBackoff($attempt, $jobUuid, $errorLabel);
+            }
+
+            // Fallback to direct curl download (with the same cookies & User-Agent) if yt-dlp failed repeatedly
+            if ($probeResult === null && $ytDlpExhausted) {
+                Log::warning('[OttDownloadService] yt-dlp failed after retries; attempting direct curl fallback', [
+                    'job_uuid' => $jobUuid,
+                    'url' => $url,
+                    'yt_dlp_error' => $lastError,
+                ]);
+
+                try {
+                    $fallbackOutcome = $this->downloadWithCurlFallback(
+                        $url,
+                        $cookieContext['path'],
+                        $workDir,
+                        $stagingMp4,
+                        $effectiveLimitRate,
+                        $jobUuid
+                    );
+                    $probeResult = $fallbackOutcome['probe'];
+                    $downloadMethod = $fallbackOutcome['method'];
+                    $successfulAttempt = $this->maxDownloadRetries + 1;
+                } catch (Throwable $curlError) {
+                    throw new RuntimeException(
+                        "yt-dlp failed to ingest Remote Media Source after {$this->maxDownloadRetries} attempt(s) ({$lastError}); "
+                        . "curl fallback also failed: {$curlError->getMessage()}",
+                        0,
+                        $curlError
+                    );
+                }
             }
 
             if ($probeResult === null || !is_file($stagingMp4)) {
@@ -294,6 +344,7 @@ class OttDownloadService
                 'size_bytes' => (int) (filesize($finalPath) ?: 0),
                 'attempts' => $successfulAttempt,
                 'partial_resumes' => $partialResumes,
+                'download_method' => $downloadMethod,
                 'limit_rate' => $effectiveLimitRate,
                 'ffprobe' => $probeResult,
                 'downloaded_at' => now()->toIso8601String(),
@@ -531,6 +582,7 @@ class OttDownloadService
 
         array_push(
             $command,
+            '--user-agent', $this->ytDlpUserAgent,
             '--no-playlist',
             '--no-progress',
             '--newline',
@@ -540,11 +592,15 @@ class OttDownloadService
             '--fragment-retries', (string) $this->ytDlpFragmentRetries,
             $sourceRetryFlag, (string) $this->ytDlpSourceRetries,
             '--file-access-retries', '3',
-            '--socket-timeout', '30',
+            '--socket-timeout', (string) $this->ytDlpSocketTimeout,
             '--concurrent-fragments', '4',
             '-f', 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b',
             '--merge-output-format', 'mp4'
         );
+
+        if ($this->ytDlpNoCheckCertificate) {
+            $command[] = '--no-check-certificate';
+        }
 
         if ($limitRate !== null && $limitRate !== '') {
             $command[] = '--limit-rate';
@@ -556,6 +612,194 @@ class OttDownloadService
         $command[] = $url;
 
         return $command;
+    }
+
+    /**
+     * Fallback downloader using curl (with the same Cookie & User-Agent headers) when yt-dlp
+     * fails repeatedly (e.g. persistent IncompleteRead on HLS fragments).
+     * If curl fetches an HLS playlist (#EXTM3U), transparently remuxes the HLS stream via ffmpeg
+     * using the same session headers so the resulting MP4 passes ffprobe validation.
+     *
+     * @return array{probe: array<string, mixed>, method: string}
+     */
+    protected function downloadWithCurlFallback(
+        string $url,
+        ?string $cookieFile,
+        string $workDir,
+        string $outputMp4Path,
+        ?string $limitRate,
+        string $jobUuid
+    ): array {
+        $this->purgeStagingMediaFiles($workDir, $outputMp4Path);
+
+        $cookieHeader = $this->buildCookieHeaderFromFile($cookieFile);
+        $curlCommand = [
+            $this->curlBinary,
+            '--fail',
+            '--location',
+            '--silent',
+            '--show-error',
+            '--continue-at', '-',
+            '--connect-timeout', (string) $this->ytDlpSocketTimeout,
+            '--max-time', (string) $this->downloadTimeoutSeconds,
+            '--retry', (string) $this->ytDlpRetries,
+            '--retry-delay', '5',
+        ];
+
+        if ($this->ytDlpNoCheckCertificate) {
+            $curlCommand[] = '--insecure';
+        }
+
+        if ($cookieHeader !== '') {
+            $curlCommand[] = '-H';
+            $curlCommand[] = "Cookie: {$cookieHeader}";
+        }
+
+        $curlCommand[] = '-H';
+        $curlCommand[] = "User-Agent: {$this->ytDlpUserAgent}";
+
+        if ($limitRate !== null && $limitRate !== '') {
+            $curlCommand[] = '--limit-rate';
+            $curlCommand[] = $limitRate;
+        }
+
+        $curlCommand[] = '-o';
+        $curlCommand[] = $outputMp4Path;
+        $curlCommand[] = $url;
+
+        $attemptStart = microtime(true);
+        $process = new Process($curlCommand);
+        $process->setTimeout($this->downloadTimeoutSeconds);
+        $process->run();
+
+        if (!$process->isSuccessful()) {
+            $detail = trim($process->getErrorOutput() ?: $process->getOutput());
+            throw new RuntimeException(
+                sprintf('curl exited with code %d: %s', (int) ($process->getExitCode() ?? -1), $this->summarizeProcessOutput($detail))
+            );
+        }
+
+        if (!is_file($outputMp4Path) || (filesize($outputMp4Path) ?: 0) === 0) {
+            throw new RuntimeException('curl fallback produced an empty output file.');
+        }
+
+        $method = 'curl_fallback';
+        $headBytes = (string) file_get_contents($outputMp4Path, false, null, 0, 128);
+
+        // If curl downloaded an HLS manifest (#EXTM3U), remux the stream into MP4 via ffmpeg with identical headers
+        if (str_starts_with(ltrim($headBytes), '#EXTM3U')) {
+            Log::info('[OttDownloadService] curl fallback retrieved HLS manifest (#EXTM3U); remuxing stream via ffmpeg', [
+                'job_uuid' => $jobUuid,
+                'url' => $url,
+            ]);
+
+            $remuxedMp4 = $workDir . DIRECTORY_SEPARATOR . 'curl_hls_remux.mp4';
+            $ffmpegCommand = [
+                $this->ffmpegBinary,
+                '-y',
+                '-user_agent', $this->ytDlpUserAgent,
+                '-reconnect', '1',
+                '-reconnect_streamed', '1',
+                '-reconnect_delay_max', '5',
+                '-rw_timeout', (string) ($this->ytDlpSocketTimeout * 1_000_000),
+            ];
+
+            if ($cookieHeader !== '') {
+                $ffmpegCommand[] = '-headers';
+                $ffmpegCommand[] = "Cookie: {$cookieHeader}\r\n";
+            }
+
+            array_push(
+                $ffmpegCommand,
+                '-i', $url,
+                '-c', 'copy',
+                '-movflags', '+faststart',
+                $remuxedMp4
+            );
+
+            $ffmpegProcess = new Process($ffmpegCommand);
+            $ffmpegProcess->setTimeout($this->downloadTimeoutSeconds);
+            $ffmpegProcess->run();
+
+            if (!$ffmpegProcess->isSuccessful() || !is_file($remuxedMp4)) {
+                $detail = trim($ffmpegProcess->getErrorOutput() ?: $ffmpegProcess->getOutput());
+                throw new RuntimeException(
+                    'curl fetched HLS playlist (#EXTM3U) but ffmpeg remux failed: ' . $this->summarizeProcessOutput($detail)
+                );
+            }
+
+            @unlink($outputMp4Path);
+            if (!@rename($remuxedMp4, $outputMp4Path)) {
+                if (!@copy($remuxedMp4, $outputMp4Path)) {
+                    throw new RuntimeException('Failed to finalize ffmpeg HLS remuxed MP4 from curl fallback.');
+                }
+                @unlink($remuxedMp4);
+            }
+
+            $method = 'curl_hls_ffmpeg_fallback';
+        }
+
+        $probe = $this->validateDownloadedFileWithFfprobe($outputMp4Path);
+
+        Log::info('[OttDownloadService] curl fallback completed and passed ffprobe validation', [
+            'job_uuid' => $jobUuid,
+            'method' => $method,
+            'elapsed_seconds' => round(microtime(true) - $attemptStart, 2),
+            'probe' => $probe,
+        ]);
+
+        return [
+            'probe' => $probe,
+            'method' => $method,
+        ];
+    }
+
+    /**
+     * Parses a Netscape cookies.txt file (or raw Cookie header text) into a "name=value; ..." header string.
+     */
+    protected function buildCookieHeaderFromFile(?string $cookieFile): string
+    {
+        if ($cookieFile === null || $cookieFile === '' || !is_file($cookieFile)) {
+            return '';
+        }
+
+        $content = (string) file_get_contents($cookieFile);
+        $lines = preg_split('/\r\n|\r|\n/', $content) ?: [];
+        $pairs = [];
+
+        foreach ($lines as $line) {
+            $trimmed = trim($line);
+            if ($trimmed === '') {
+                continue;
+            }
+
+            if (str_starts_with($trimmed, '#HttpOnly_')) {
+                $trimmed = substr($trimmed, strlen('#HttpOnly_'));
+            } elseif (str_starts_with($trimmed, '#')) {
+                continue;
+            }
+
+            $parts = explode("\t", $trimmed);
+            if (count($parts) >= 7) {
+                $name = trim($parts[5]);
+                $value = trim($parts[6]);
+                if ($name !== '') {
+                    $pairs[$name] = "{$name}={$value}";
+                }
+            }
+        }
+
+        if (!empty($pairs)) {
+            return implode('; ', array_values($pairs));
+        }
+
+        // Fallback for raw single-line Cookie header string
+        $fallback = trim($content);
+        if ($fallback !== '' && !str_starts_with($fallback, '#') && str_contains($fallback, '=')) {
+            return preg_replace('/\s+/', ' ', $fallback) ?? $fallback;
+        }
+
+        return '';
     }
 
     /**
@@ -958,16 +1202,28 @@ class OttDownloadService
      */
     protected function probeRemoteTitle(string $url, string $cookieFile, string $fallbackId): string
     {
-        $process = new Process([
+        $command = [
             $this->ytDlpBinary,
             '--cookies', $cookieFile,
+            '--user-agent', $this->ytDlpUserAgent,
             '--no-playlist',
             '--retries', (string) $this->ytDlpRetries,
+            '--socket-timeout', (string) $this->ytDlpSocketTimeout,
+        ];
+
+        if ($this->ytDlpNoCheckCertificate) {
+            $command[] = '--no-check-certificate';
+        }
+
+        array_push(
+            $command,
             '--print', '%(title)s',
             '--skip-download',
-            $url,
-        ]);
-        $process->setTimeout(60);
+            $url
+        );
+
+        $process = new Process($command);
+        $process->setTimeout($this->ytDlpSocketTimeout);
         $process->run();
 
         if ($process->isSuccessful()) {
