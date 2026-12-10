@@ -26,10 +26,22 @@ def download_netflix(title_id, cookies_file):
         'Accept-Language': 'es-ES,es;q=0.8,en-US;q=0.5,en;q=0.3',
     }
     
+    # Deshabilitar redirecciones automáticas para manejarlas manualmente
+    session.allow_redirects = False
+    
     print(f"Conectando a {url}...")
     response = session.get(url, headers=headers, timeout=30)
     
-    if response.status_code != 200:
+    # Si hay redirección, seguir la URL final
+    if response.status_code in [301, 302, 303, 307, 308]:
+        redirect_url = response.headers.get('Location')
+        if redirect_url and not redirect_url.startswith('intent://'):
+            print(f"Redirigido a: {redirect_url}")
+            response = session.get(redirect_url, headers=headers, timeout=30)
+        else:
+            print(f"Redirección intent no manejada: {redirect_url}")
+            return
+    elif response.status_code != 200:
         print(f"Error HTTP: {response.status_code}")
         return
     
