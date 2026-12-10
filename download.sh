@@ -3,7 +3,7 @@
 # Variables
 NETFLIX_ID=$1
 TITLE=$2
-YT_DLP="python3.9 -m yt_dlp"
+YT_DLP="python3.10 -m yt_dlp"
 COOKIES="/home/server01/netflix_cookies.txt"
 OUTPUT_DIR="/var/www/html/storage/media"
 
