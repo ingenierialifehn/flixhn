@@ -1,44 +1,55 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
-import subprocess
+import requests
+from bs4 import BeautifulSoup
 import json
-import sys
+import re
 
-def get_stream_url(netflix_id, cookies_file):
-    """
-    Extrae la URL del stream HLS de Netflix usando yt-dlp.
-    """
-    # URL de reproducción de Netflix
-    url = f"https://www.netflix.com/watch/{netflix_id}"
+def get_netflix_stream(title_id, cookies_file):
+    url = f"https://www.netflix.com/title/{title_id}"
     
-    # Comando yt-dlp para solo mostrar la URL del stream (sin descargar)
-    cmd = [
-        'yt-dlp',
-        '--cookies', cookies_file,
-        '--print', 'url',
-        '-f', 'bestvideo+bestaudio/best',
-        url
-    ]
+    # Leer cookies del archivo Netscape
+    session = requests.Session()
+    with open(cookies_file, 'r') as f:
+        for line in f:
+            if line.startswith('#'): continue
+            parts = line.strip().split('\t')
+            if len(parts) >= 7:
+                session.cookies.set(parts[4], parts[6], domain=parts[2])
     
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        return result.stdout.strip()
-    except Exception as e:
-        print(f"Error obteniendo stream: {e}", file=sys.stderr)
-        return None
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    }
+    
+    response = session.get(url, headers=headers)
+    if response.status_code != 200:
+        print(f"Error HTTP: {response.status_code}")
+        return
+    
+    soup = BeautifulSoup(response.text, 'html.parser')
+    
+    # Buscar el JSON de configuración
+    match = re.search(r'window\.__NETFLIX__ = ({.*?});', response.text, re.DOTALL)
+    if not match:
+        print("No se encontró el JSON de configuración")
+        return
+    
+    config = json.loads(match.group(1))
+    
+    # Extraer streams
+    playability = config.get('playabilityStatus', {})
+    streaming_data = playability.get('streamingData', {})
+    formats = streaming_data.get('formats', [])
+    
+    if not formats:
+        print("No se encontraron formatos")
+        return
+    
+    # Obtener el primer stream disponible
+    stream_url = formats[0].get('url')
+    if not stream_url:
+        print("No se encontró URL de stream")
+        return
+    
+    print(stream_url)
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        print("Uso: python3 get_netflix_stream.py <NETFLIX_ID> <COOKIES_FILE>")
-        sys.exit(1)
-    
-    netflix_id = sys.argv[1]
-    cookies_file = sys.argv[2]
-    
-    stream_url = get_stream_url(netflix_id, cookies_file)
-    
-    if stream_url:
-        print(json.dumps({"status": "success", "stream_url": stream_url}))
-    else:
-        print(json.dumps({"status": "error", "message": "No se pudo obtener el stream"}))
+    get_netflix_stream("81678621", "/home/server01/fresh_netflix_cookies.txt")
