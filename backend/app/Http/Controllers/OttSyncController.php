@@ -340,6 +340,42 @@ class OttSyncController extends Controller
         return response()->json($results);
     }
 
+    /**
+     * Convierte un ID de Netflix a su URL de reproducción (/watch/) únicamente cuando
+     * se solicita reproducir el contenido (separado de la búsqueda de metadatos).
+     */
+    public function play(Request $request, string $netflixId)
+    {
+        $cleanId = OttSyncService::extractNetflixIdFromUrl($netflixId)
+            ?? preg_replace('/\D+/', '', trim($netflixId));
+
+        if ($cleanId === '') {
+            return response()->json([
+                'success' => false,
+                'message' => 'ID de Netflix inválido.',
+            ], 422);
+        }
+
+        $watchUrl = app(OttSyncService::class)->getWatchUrl($cleanId);
+        $appUrl = "netflix://title/{$cleanId}";
+
+        if ($request->boolean('redirect')) {
+            return redirect()->away($watchUrl);
+        }
+
+        if ($request->wantsJson() || $request->is('api/*')) {
+            return response()->json([
+                'success'    => true,
+                'netflix_id' => $cleanId,
+                'watch_url'  => $watchUrl,
+                'url'        => $watchUrl,
+                'app_url'    => $appUrl,
+            ]);
+        }
+
+        return $watchUrl;
+    }
+
     public function clearCache(Request $request): JsonResponse
     {
         try {

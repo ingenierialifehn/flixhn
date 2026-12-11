@@ -450,6 +450,9 @@ Route::post('/ingest/tasks/{id}/retry', [OttProviderController::class, 'retryTas
 
 // Búsqueda de metadatos y resultados OTT sin forzar URL de reproducción (/watch/)
 Route::get('/ottsync/search/{query}', [OttSyncController::class, 'search']);
+// Resolución explícita de reproducción (/watch/) solo cuando el usuario solicita reproducir
+Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
+Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
 
 Route::prefix('v1')->group(function () {
     Route::post('/download', [OttProviderController::class, 'download']);
