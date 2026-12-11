@@ -734,6 +734,9 @@ class OttSyncService
                 $url = self::cleanExtractedUrl((string) ($offer['standardWebURL'] ?? ''));
                 if ($url !== '' && in_array($short, $targetPkgs, true)) {
                     $webUrl = $url;
+                    if ($norm === 'netflix' && preg_match('#/title/(\d+)#', $webUrl, $match)) {
+                        $webUrl = str_replace('/title/', '/watch/', $webUrl);
+                    }
                     break;
                 }
             }
