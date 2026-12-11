@@ -448,6 +448,9 @@ Route::post('/admin/ingest/tasks/{id}/retry', [OttProviderController::class, 're
 Route::post('/ingest/tasks/{id}/cancel', [OttProviderController::class, 'cancelTask']);
 Route::post('/ingest/tasks/{id}/retry', [OttProviderController::class, 'retryTask']);
 
+// Búsqueda de metadatos y resultados OTT sin forzar URL de reproducción (/watch/)
+Route::get('/ottsync/search/{query}', [OttSyncController::class, 'search']);
+
 Route::prefix('v1')->group(function () {
     Route::post('/download', [OttProviderController::class, 'download']);
     Route::get('/tasks', [OttProviderController::class, 'tasks']);

@@ -175,16 +175,21 @@ class OttSyncController extends Controller
     }
 
     /**
-     * Endpoint específico para búsquedas dinámicas reales
+     * Endpoint específico para búsquedas dinámicas reales (metadatos y listado sin forzar /watch/)
      */
-    public function search(Request $request)
+    public function search(Request $request, ?string $query = null)
     {
-        $query = trim((string) ($request->input('q') ?: $request->input('query', '')));
+        $rawQuery = $query ?? $request->route('query');
+        if ($rawQuery === null || trim((string) $rawQuery) === '') {
+            $rawQuery = $request->input('q') ?: $request->input('query', '');
+        }
+        $query = trim((string) $rawQuery);
 
         if ($query === '') {
             if ($request->wantsJson() || $request->is('api/*')) {
                 return response()->json([
                     'success'      => true,
+                    'query'        => '',
                     'viewData'     => ['query' => '', 'results' => [], 'totalResults' => 0],
                     'results'      => [],
                     'totalResults' => 0,
@@ -197,8 +202,12 @@ class OttSyncController extends Controller
         $sessionData = $this->resolveNetflixSession();
 
         try {
-            // Buscar contenido REAL en la plataforma especificada
-            $results = OttSyncService::searchReal($query, $platform ? (string) $platform : null);
+            // Buscar contenido REAL devolviendo metadatos y URL /title/ (sin forzar /watch/)
+            if ($platform && OttSyncService::normalizePlatformKey((string) $platform) === 'netflix') {
+                $results = app(OttSyncService::class)->searchNetflix($query);
+            } else {
+                $results = OttSyncService::searchReal($query, $platform ? (string) $platform : null);
+            }
 
             $viewData = [
                 'query'        => $query,
@@ -220,6 +229,7 @@ class OttSyncController extends Controller
             if ($request->wantsJson() || $request->is('api/*')) {
                 return response()->json([
                     'success'      => true,
+                    'query'        => $query,
                     'viewData'     => $viewData,
                     'results'      => $results,
                     'totalResults' => count($results),
@@ -299,9 +309,22 @@ class OttSyncController extends Controller
     /**
      * Métodos de búsqueda por plataforma
      */
-    public function searchNetflix(Request $request): JsonResponse
+    public function searchNetflix(Request $request, ?string $query = null): JsonResponse
     {
-        return $this->searchProvider($request, 'netflix');
+        $rawQuery = $query ?? $request->route('query');
+        if ($rawQuery === null || trim((string) $rawQuery) === '') {
+            $rawQuery = $request->input('q') ?: $request->input('query', '');
+        }
+        $cleanQuery = trim((string) $rawQuery);
+
+        try {
+            $results = app(OttSyncService::class)->searchNetflix($cleanQuery);
+        } catch (\Throwable $e) {
+            Log::warning("searchNetflix error: " . $e->getMessage());
+            $results = [];
+        }
+
+        return response()->json($results);
     }
 
     public function searchProvider(Request $request, string $provider): JsonResponse

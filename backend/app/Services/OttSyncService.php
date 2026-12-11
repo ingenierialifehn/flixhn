@@ -401,9 +401,12 @@ class OttSyncService
                     $poster = 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $posterUrl);
                 }
 
-                $offerLinks = self::extractOfferUrlsFromNode($node, $normPlatform, $title);
+                $offerLinks = self::extractOfferUrlsFromNode($node, $normPlatform, $title, false);
                 $item = [
                     'id'             => 'ott_' . $normPlatform . '_' . $objectId,
+                    'netflix_id'     => $offerLinks['netflix_id'] ?? null,
+                    'url'            => $offerLinks['web_url'],
+                    'title_url'      => $offerLinks['web_url'],
                     'web_url'        => $offerLinks['web_url'],
                     'app_url'        => $offerLinks['app_url'],
                     'unique_id'      => 'ott_' . $normPlatform . '_' . $objectId,
@@ -702,9 +705,92 @@ class OttSyncService
     }
 
     /**
-     * Extrae la URL oficial real y el deep-link nativo de la plataforma desde las ofertas JustWatch.
+     * Extrae el ID numérico de Netflix desde cualquier URL de /title/, /watch/ o parámetro jbv.
      */
-    public static function extractOfferUrlsFromNode(array $node, string $platform, string $title = ''): array
+    public static function extractNetflixIdFromUrl(?string $url): ?string
+    {
+        if (empty($url)) {
+            return null;
+        }
+        if (preg_match('#(?:netflix\.com/(?:[^/?#]+/)?(?:title|watch)/|[?&]jbv=)(\d+)#i', $url, $m)) {
+            return $m[1];
+        }
+        return null;
+    }
+
+    /**
+     * Construye la URL directa de reproducción (/watch/) de Netflix a partir del ID numérico.
+     */
+    public static function buildWatchUrl($netflixId): string
+    {
+        $raw = trim((string) $netflixId);
+        $extracted = self::extractNetflixIdFromUrl($raw);
+        $cleanId = $extracted ?? preg_replace('/\D+/', '', $raw);
+        if ($cleanId === '') {
+            return 'https://www.netflix.com/';
+        }
+
+        return "https://www.netflix.com/watch/{$cleanId}";
+    }
+
+    /**
+     * Devuelve la URL de reproducción (/watch/) de Netflix mantenida separada de la búsqueda.
+     */
+    public function getWatchUrl($netflixId): string
+    {
+        return self::buildWatchUrl($netflixId);
+    }
+
+    /**
+     * Busca metadatos y resultados en Netflix usando JustWatch (con respaldo al catálogo conectado),
+     * devolviendo ID, Título, Poster y URL de /title/ (sin forzar /watch/).
+     */
+    public function searchNetflix($query): array
+    {
+        $cleanQuery = trim((string) $query);
+        if ($cleanQuery === '') {
+            return [];
+        }
+
+        $rawResults = self::searchRemoteOttCatalog($cleanQuery, 'netflix');
+        if (empty($rawResults)) {
+            $rawResults = self::searchLocalConnectedCatalog($cleanQuery, 'netflix');
+        }
+
+        $results = [];
+        foreach ($rawResults as $item) {
+            $webUrl = (string) ($item['web_url'] ?? $item['url'] ?? '');
+            $netflixId = $item['netflix_id'] ?? self::extractNetflixIdFromUrl($webUrl);
+
+            if ($netflixId !== null) {
+                $titleUrl = "https://www.netflix.com/title/{$netflixId}";
+                $appUrl = "netflix://title/{$netflixId}";
+            } else {
+                // Asegurar que nunca se devuelva una URL /watch/ en resultados de búsqueda
+                $titleUrl = $webUrl !== ''
+                    ? preg_replace('#netflix\.com/(?:[^/?#]+/)?watch/(\d+)#i', 'netflix.com/title/$1', $webUrl)
+                    : 'https://www.netflix.com/search?q=' . rawurlencode((string) ($item['title'] ?? $cleanQuery));
+                $appUrl = (string) ($item['app_url'] ?? $titleUrl);
+            }
+
+            $item['netflix_id'] = $netflixId;
+            $item['url'] = $titleUrl;
+            $item['title_url'] = $titleUrl;
+            $item['web_url'] = $titleUrl;
+            $item['app_url'] = $appUrl;
+
+            $results[] = $item;
+        }
+
+        return $results;
+    }
+
+    /**
+     * Extrae la URL oficial real y el deep-link nativo de la plataforma desde las ofertas JustWatch.
+     * Por defecto ($forceWatchUrl = false) devuelve la URL de ficha (/title/) en Netflix para búsqueda;
+     * solo usa /watch/ cuando se solicita explícitamente para reproducción ($forceWatchUrl = true).
+     */
+    public static function extractOfferUrlsFromNode(array $node, string $platform, string $title = '', bool $forceWatchUrl = false): array
     {
         $norm = self::normalizePlatformKey($platform) ?: strtolower(trim($platform));
         $targetPkgs = self::resolvePlatformPackageKeys($norm);
@@ -795,9 +881,15 @@ class OttSyncService
         }
 
         $appUrl = $webUrl;
-        if ($norm === 'netflix' && preg_match('#(?:netflix\.com/(?:[^/?#]+/)?(?:title|watch)/|[?&]jbv=)(\d+)#i', $webUrl, $m)) {
-            $webUrl = "https://www.netflix.com/watch/{$m[1]}";
-            $appUrl = "netflix://title/{$m[1]}";
+        $netflixId = null;
+        if ($norm === 'netflix') {
+            $netflixId = self::extractNetflixIdFromUrl($webUrl);
+            if ($netflixId !== null) {
+                $webUrl = $forceWatchUrl
+                    ? self::buildWatchUrl($netflixId)
+                    : "https://www.netflix.com/title/{$netflixId}";
+                $appUrl = "netflix://title/{$netflixId}";
+            }
         } elseif (str_contains($norm, 'disney')) {
             $appUrl = preg_replace('#^https?://(?:www\.)?disneyplus\.com/#i', 'disneyplus://', $webUrl) ?: $webUrl;
         } elseif (str_contains($norm, 'prime') || str_contains($norm, 'amazon')) {
@@ -807,8 +899,9 @@ class OttSyncService
         }
 
         return [
-            'web_url' => $webUrl,
-            'app_url' => $appUrl,
+            'web_url'    => $webUrl,
+            'app_url'    => $appUrl,
+            'netflix_id' => $netflixId,
         ];
     }
 
@@ -825,7 +918,7 @@ class OttSyncService
                     'standardWebURL' => $preferredWebUrl,
                     'package' => ['shortName' => self::resolvePlatformPackageKey($norm)],
                 ]]
-            ], $norm, $title);
+            ], $norm, $title, true);
             if (!empty($preferredAppUrl)) {
                 $links['app_url'] = $preferredAppUrl;
             }
@@ -883,7 +976,7 @@ class OttSyncService
                     $bestNode = $edges[0]['node'];
                 }
                 if ($bestNode) {
-                    $resolved = self::extractOfferUrlsFromNode($bestNode, $norm, $title);
+                    $resolved = self::extractOfferUrlsFromNode($bestNode, $norm, $title, true);
                 }
             }
         } catch (\Throwable $e) {
@@ -891,7 +984,7 @@ class OttSyncService
         }
 
         if (!$resolved) {
-            $resolved = self::extractOfferUrlsFromNode([], $norm, $title);
+            $resolved = self::extractOfferUrlsFromNode([], $norm, $title, true);
         }
 
         try {
@@ -996,9 +1089,12 @@ class OttSyncService
                             $poster = 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $posterUrl);
                         }
 
-                        $offerLinks = self::extractOfferUrlsFromNode($node, $normPlatform, $title);
+                        $offerLinks = self::extractOfferUrlsFromNode($node, $normPlatform, $title, false);
                         $item = [
                             'id'             => 'ott_' . $normPlatform . '_' . $objectId,
+                            'netflix_id'     => $offerLinks['netflix_id'] ?? null,
+                            'url'            => $offerLinks['web_url'],
+                            'title_url'      => $offerLinks['web_url'],
                             'web_url'        => $offerLinks['web_url'],
                             'app_url'        => $offerLinks['app_url'],
                             'unique_id'      => 'ott_' . $normPlatform . '_' . $objectId,
@@ -1524,9 +1620,12 @@ class OttSyncService
                                 $poster = 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $posterUrl);
                             }
 
-                            $offerLinks = self::extractOfferUrlsFromNode($node, $norm, $title);
+                            $offerLinks = self::extractOfferUrlsFromNode($node, $norm, $title, false);
                             $item = [
                                 'id'             => 'ott_' . $norm . '_' . $objectId,
+                                'netflix_id'     => $offerLinks['netflix_id'] ?? null,
+                                'url'            => $offerLinks['web_url'],
+                                'title_url'      => $offerLinks['web_url'],
                                 'web_url'        => $offerLinks['web_url'],
                                 'app_url'        => $offerLinks['app_url'],
                                 'unique_id'      => 'ott_' . $norm . '_' . $objectId,
