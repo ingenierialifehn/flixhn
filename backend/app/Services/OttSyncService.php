@@ -734,9 +734,6 @@ class OttSyncService
                 $url = self::cleanExtractedUrl((string) ($offer['standardWebURL'] ?? ''));
                 if ($url !== '' && in_array($short, $targetPkgs, true)) {
                     $webUrl = $url;
-                    if ($norm === 'netflix' && preg_match('#/title/(\d+)#', $webUrl, $match)) {
-                        $webUrl = "https://www.netflix.com/watch/{$match[1]}";
-                    }
                     break;
                 }
             }
@@ -798,7 +795,8 @@ class OttSyncService
         }
 
         $appUrl = $webUrl;
-        if ($norm === 'netflix' && preg_match('#netflix\.com/(?:title|watch)/(\d+)#i', $webUrl, $m)) {
+        if ($norm === 'netflix' && preg_match('#(?:netflix\.com/(?:[^/?#]+/)?(?:title|watch)/|[?&]jbv=)(\d+)#i', $webUrl, $m)) {
+            $webUrl = "https://www.netflix.com/watch/{$m[1]}";
             $appUrl = "netflix://title/{$m[1]}";
         } elseif (str_contains($norm, 'disney')) {
             $appUrl = preg_replace('#^https?://(?:www\.)?disneyplus\.com/#i', 'disneyplus://', $webUrl) ?: $webUrl;
