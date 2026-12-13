@@ -991,7 +991,9 @@ class OttSyncService
     }
 
     /**
-     * Búsqueda de respaldo usando el endpoint interno de Netflix (Shakti v2) con cookies de sesión.
+     * Búsqueda interna en Netflix: extrae IDs/títulos desde <script> (__NETFLIX__ / reactContext)
+     * con preg_match_all + json_decode, intenta Shakti v2 si hay cookies y aplica fallback a
+     * watchapi.netflix.com y JustWatch GraphQL para garantizar resultados.
      */
     public function searchNetflixInternal($query, $cookies = ''): array
     {
@@ -1007,37 +1009,378 @@ class OttSyncService
             $cookieHeader = self::formatCookiesHeader($cookieHeader);
         }
 
-        if ($cookieHeader === '') {
+        // 1. Extracción desde HTML de Netflix (<script> con __NETFLIX__ / netflix.reactContext)
+        $htmlHeaders = [
+            'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language: es-ES,es;q=0.9,en;q=0.8',
+        ];
+        if ($cookieHeader !== '') {
+            $htmlHeaders[] = 'Cookie: ' . $cookieHeader;
+        }
+
+        $html = $this->curlRequest(
+            'https://www.netflix.com/search?q=' . rawurlencode($cleanQ),
+            $htmlHeaders
+        );
+
+        if ($html !== null) {
+            $extracted = $this->parseNetflixHtml($html);
+            if (!empty($extracted)) {
+                return $this->normalizeNetflixInternalResults($extracted, $cleanQ);
+            }
+        }
+
+        // 2. Endpoint interno Shakti v2 si existen cookies de sesión activas
+        if ($cookieHeader !== '') {
+            $shaktiResponse = $this->curlRequest(
+                'https://www.netflix.com/api/shakti/v2/search?query=' . rawurlencode($cleanQ),
+                [
+                    'Cookie: ' . $cookieHeader,
+                    'Accept: application/json',
+                ]
+            );
+
+            if ($shaktiResponse !== null) {
+                $decoded = json_decode($shaktiResponse, true);
+                if (is_array($decoded) && !empty($decoded)) {
+                    $normalized = $this->normalizeNetflixInternalResults($decoded, $cleanQ);
+                    if (!empty($normalized)) {
+                        return $normalized;
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback a watchapi.netflix.com y API pública de JustWatch
+        $watchApiResults = $this->searchWatchApiFallback($cleanQ);
+        if (!empty($watchApiResults)) {
+            return $this->normalizeNetflixInternalResults($watchApiResults, $cleanQ);
+        }
+
+        return $this->searchViaJustWatch($cleanQ, ['netflix']);
+    }
+
+    /**
+     * Extrae IDs numéricos, títulos y poster_url desde bloques <script> con __NETFLIX__ / reactContext.
+     *
+     * @return array<int, array{id: string, title: string, poster_url: ?string}>
+     */
+    protected function parseNetflixHtml(string $html): array
+    {
+        $indexed = [];
+        $rawIds  = [];
+
+        if (!preg_match_all('~<script\b[^>]*>(.*?)</script>~is', $html, $scriptMatches)) {
             return [];
         }
 
-        $ch = curl_init();
-        curl_setopt_array($ch, [
-            CURLOPT_URL            => 'https://www.netflix.com/api/shakti/v2/search?query=' . urlencode($cleanQ),
-            CURLOPT_HTTPHEADER     => [
-                'Cookie: ' . $cookieHeader,
-                'Accept: application/json',
-            ],
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            CURLOPT_CONNECTTIMEOUT => 5,
-            CURLOPT_TIMEOUT        => 10,
-        ]);
+        $assignPattern = '~(?:window\.)?(?:__NETFLIX__[A-Z0-9_]*|netflix\.reactContext)\s*=\s*(?:JSON\.parse\(\s*["\'](.*?)["\']\s*\)|(\{.*\}))\s*;?~is';
+        $idPattern     = '~\"(?:videoId|titleId|id|unifiedEntityId)\"\s*:\s*\"?(?:Video:)?(\d{6,10})\"?|\"(\d{7,9})\"\s*:\s*\{\s*\"(?:title|summary|boxart|name)\"~i';
 
-        $response = curl_exec($ch);
-        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        foreach ($scriptMatches[1] as $scriptContent) {
+            if (stripos($scriptContent, '__NETFLIX__') === false && stripos($scriptContent, 'reactContext') === false) {
+                continue;
+            }
 
-        if ($httpCode < 200 || $httpCode >= 300 || !is_string($response) || $response === '') {
+            if (preg_match_all($assignPattern, $scriptContent, $jsonMatches, PREG_SET_ORDER)) {
+                foreach ($jsonMatches as $match) {
+                    $rawFragment = ($match[1] ?? '') !== '' ? $match[1] : ($match[2] ?? '');
+                    if ($rawFragment === '') {
+                        continue;
+                    }
+
+                    $decoded = $this->decodeNetflixJsonFragment($rawFragment);
+                    if (is_array($decoded)) {
+                        $this->extractTitlesFromDecodedJson($decoded, $indexed);
+                    }
+
+                    if (preg_match_all($idPattern, $rawFragment, $idMatches)) {
+                        $found = array_filter(array_merge($idMatches[1], $idMatches[2]));
+                        foreach ($found as $id) {
+                            $rawIds[$id] = $rawFragment;
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach ($rawIds as $id => $fragment) {
+            if (isset($indexed[$id])) {
+                continue;
+            }
+
+            $title     = null;
+            $posterUrl = null;
+            $quotedId  = preg_quote((string) $id, '~');
+
+            if (preg_match('~\"' . $quotedId . '\"\s*:\s*\{[^{}]{0,1500}?\"(?:title|name)\"\s*:\s*\"((?:\\\\.|[^\"\\\\])+)\"~is', $fragment, $tm)) {
+                $title = stripcslashes($tm[1]);
+            }
+
+            if (preg_match('~\"' . $quotedId . '\"\s*:\s*\{.{0,2000}?(https?:\\\\?/\\\\?/[^\"\'\s\\\\<>]*nflxso\.net[^\"\'\s\\\\<>]+)~is', $fragment, $pm)) {
+                $posterUrl = str_replace('\/', '/', $pm[1]);
+            }
+
+            if ($title !== null && $title !== '') {
+                $indexed[$id] = [
+                    'id'         => (string) $id,
+                    'title'      => $title,
+                    'poster_url' => $posterUrl,
+                ];
+            }
+        }
+
+        return array_values($indexed);
+    }
+
+    /**
+     * Decodifica el JSON incrustado soportando escapes hexadecimales (\x22, \x7B, \x7D).
+     */
+    protected function decodeNetflixJsonFragment(string $rawFragment): ?array
+    {
+        $candidate = trim($rawFragment);
+
+        $decoded = json_decode($candidate, true);
+        if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+            return $decoded;
+        }
+
+        $unescaped = preg_replace_callback(
+            '~\\\\x([0-9a-fA-F]{2})~',
+            static fn (array $m): string => chr(hexdec($m[1])),
+            $candidate
+        );
+
+        if (is_string($unescaped)) {
+            $decoded = json_decode($unescaped, true);
+            if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                return $decoded;
+            }
+
+            $balanced = $this->extractBalancedJsonObject($unescaped);
+            if ($balanced !== null) {
+                $decoded = json_decode($balanced, true);
+                if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                    return $decoded;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Extrae el primer objeto JSON {...} balanceado respetando cadenas y escapes.
+     */
+    protected function extractBalancedJsonObject(string $input): ?string
+    {
+        $start = strpos($input, '{');
+        if ($start === false) {
+            return null;
+        }
+
+        $length   = strlen($input);
+        $depth    = 0;
+        $inString = false;
+        $escaped  = false;
+
+        for ($i = $start; $i < $length; $i++) {
+            $ch = $input[$i];
+
+            if ($inString) {
+                if ($escaped) {
+                    $escaped = false;
+                } elseif ($ch === '\\') {
+                    $escaped = true;
+                } elseif ($ch === '"') {
+                    $inString = false;
+                }
+                continue;
+            }
+
+            if ($ch === '"') {
+                $inString = true;
+            } elseif ($ch === '{') {
+                $depth++;
+            } elseif ($ch === '}') {
+                $depth--;
+                if ($depth === 0) {
+                    return substr($input, $start, $i - $start + 1);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Recorre el JSON decodificado de Netflix para extraer id, title y poster_url.
+     */
+    protected function extractTitlesFromDecodedJson(array $node, array &$indexed): void
+    {
+        foreach ($node as $key => $value) {
+            if (!is_array($value)) {
+                continue;
+            }
+
+            $candidateId = null;
+            if (isset($value['summary']['id']) && preg_match('~^\d{6,10}$~', (string) $value['summary']['id'])) {
+                $candidateId = (string) $value['summary']['id'];
+            } elseif (isset($value['videoId']) && preg_match('~^\d{6,10}$~', (string) $value['videoId'])) {
+                $candidateId = (string) $value['videoId'];
+            } elseif (isset($value['id']) && preg_match('~^\d{6,10}$~', (string) $value['id'])) {
+                $candidateId = (string) $value['id'];
+            } elseif (is_string($key) && preg_match('~^\d{6,10}$~', $key)) {
+                $candidateId = $key;
+            }
+
+            $title = $value['title']
+                ?? $value['name']
+                ?? ($value['summary']['title'] ?? null)
+                ?? ($value['jawSummary']['title'] ?? null);
+
+            if ($candidateId !== null && is_string($title) && trim($title) !== '') {
+                $posterUrl = $this->findPosterUrlInNode($value);
+                if (!isset($indexed[$candidateId]) || ($indexed[$candidateId]['poster_url'] === null && $posterUrl !== null)) {
+                    $indexed[$candidateId] = [
+                        'id'         => $candidateId,
+                        'title'      => trim($title),
+                        'poster_url' => $posterUrl,
+                    ];
+                }
+            }
+
+            $this->extractTitlesFromDecodedJson($value, $indexed);
+        }
+    }
+
+    /**
+     * Localiza la primera URL de póster/boxart válida dentro de un nodo de título.
+     */
+    protected function findPosterUrlInNode(array $node): ?string
+    {
+        foreach (['poster_url', 'posterUrl', 'boxart', 'image', 'url'] as $key) {
+            if (isset($node[$key]) && is_string($node[$key]) && filter_var($node[$key], FILTER_VALIDATE_URL)) {
+                return $node[$key];
+            }
+        }
+
+        foreach (['boxarts', 'boxart', 'artwork', 'jawSummary', 'images'] as $nestedKey) {
+            if (isset($node[$nestedKey]) && is_array($node[$nestedKey])) {
+                $found = $this->findFirstImageUrlRecursive($node[$nestedKey]);
+                if ($found !== null) {
+                    return $found;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    protected function findFirstImageUrlRecursive(array $data): ?string
+    {
+        foreach ($data as $value) {
+            if (is_string($value) && preg_match('~^https?://~i', $value)) {
+                return $value;
+            }
+            if (is_array($value)) {
+                $found = $this->findFirstImageUrlRecursive($value);
+                if ($found !== null) {
+                    return $found;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Fallback público usando https://watchapi.netflix.com/search/title?query=...
+     *
+     * @return array<int, array{id: string, title: string, poster_url: ?string}>
+     */
+    protected function searchWatchApiFallback(string $query): array
+    {
+        $response = $this->curlRequest(
+            'https://watchapi.netflix.com/search/title?query=' . rawurlencode($query),
+            ['Accept: application/json']
+        );
+
+        if ($response === null) {
             return [];
         }
 
         $decoded = json_decode($response, true);
-        if (!is_array($decoded) || empty($decoded)) {
+        if (!is_array($decoded)) {
             return [];
         }
 
-        return $this->normalizeNetflixInternalResults($decoded, $cleanQ);
+        $items   = $decoded['results'] ?? $decoded['titles'] ?? $decoded['items'] ?? (array_is_list($decoded) ? $decoded : []);
+        $results = [];
+
+        foreach ($items as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+
+            $id    = (string) ($item['id'] ?? $item['netflix_id'] ?? $item['objectId'] ?? '');
+            $title = trim((string) ($item['title'] ?? $item['name'] ?? ''));
+
+            if ($id === '' || $title === '') {
+                continue;
+            }
+
+            $poster = $item['poster_url'] ?? $item['posterUrl'] ?? $item['poster'] ?? null;
+            if (is_string($poster) && str_contains($poster, '{profile}')) {
+                $poster = 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $poster);
+            }
+
+            $results[$id] = [
+                'id'         => $id,
+                'title'      => $title,
+                'poster_url' => is_string($poster) && $poster !== '' ? $poster : null,
+            ];
+        }
+
+        return array_values($results);
+    }
+
+    /**
+     * Cliente cURL reutilizable (GET/POST) con descompresión automática y timeout seguro.
+     */
+    protected function curlRequest(string $url, array $headers = [], ?string $postBody = null): ?string
+    {
+        $ch = curl_init();
+
+        $options = [
+            CURLOPT_URL            => $url,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS      => 3,
+            CURLOPT_ENCODING       => '',
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT        => 10,
+            CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            CURLOPT_HTTPHEADER     => $headers,
+        ];
+
+        if ($postBody !== null) {
+            $options[CURLOPT_POST]       = true;
+            $options[CURLOPT_POSTFIELDS] = $postBody;
+        }
+
+        curl_setopt_array($ch, $options);
+
+        $body     = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlErr  = curl_errno($ch);
+        curl_close($ch);
+
+        if ($curlErr !== 0 || $httpCode < 200 || $httpCode >= 300 || !is_string($body) || $body === '') {
+            return null;
+        }
+
+        return $body;
     }
 
     /**
