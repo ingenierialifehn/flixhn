@@ -291,8 +291,8 @@ class OttSyncService
     }
 
     /**
-     * Búsqueda global en todas las plataformas conectadas usando searchViaJustWatch
-     * (intenta watchapi.netflix.com y, si falla, recurre al endpoint público de JustWatch).
+     * Búsqueda global en todas las plataformas conectadas usando JustWatch primero,
+     * con respaldo a Netflix interno si existen cookies activas.
      */
     public static function searchAllPlatforms(string $query, ?array $platforms = null): array
     {
@@ -306,11 +306,22 @@ class OttSyncService
             $platforms = !empty($connected) ? $connected : ['netflix', 'amazon_prime', 'disney_plus'];
         }
 
-        return self::searchRemoteOttCatalogMulti($cleanQ, $platforms);
+        $service = new self();
+        $results = $service->searchViaJustWatch($cleanQ, $platforms);
+        if (!empty($results)) {
+            return $results;
+        }
+
+        $cookies = self::resolveNetflixCookies();
+        if ($cookies) {
+            return $service->searchNetflixInternal($cleanQ, $cookies);
+        }
+
+        return [];
     }
 
     /**
-     * Búsqueda global multi-plataforma delegada a searchViaJustWatch (watchapi + respaldo JustWatch público)
+     * Búsqueda global multi-plataforma delegada a searchViaJustWatch
      */
     public static function searchRemoteOttCatalogMulti(string $query, array $platforms): array
     {
@@ -335,13 +346,26 @@ class OttSyncService
         }
 
         try {
-            // 1. Buscar en el catálogo remoto REAL usando searchViaJustWatch (watchapi + respaldo JustWatch)
-            $remoteResults = (new self())->searchViaJustWatch($cleanQ, [$platform]);
+            $service = new self();
+
+            // 1. Buscar en el catálogo remoto REAL usando JustWatch primero
+            $remoteResults = $service->searchViaJustWatch($cleanQ, [$platform]);
             if (!empty($remoteResults)) {
                 return $remoteResults;
             }
 
-            // 2. Si no hubo coincidencias en el catálogo remoto, consultar títulos ya catalogados
+            // 2. Si es Netflix y no hubo resultados en JustWatch, intentar Netflix interno (como respaldo)
+            if ($platform === 'netflix') {
+                $cookies = self::resolveNetflixCookies();
+                if ($cookies) {
+                    $internalResults = $service->searchNetflixInternal($cleanQ, $cookies);
+                    if (!empty($internalResults)) {
+                        return $internalResults;
+                    }
+                }
+            }
+
+            // 3. Si no hubo coincidencias en el catálogo remoto, consultar títulos ya catalogados
             // EXCLUSIVAMENTE para esa plataforma conectada (NUNCA mezclar títulos locales ni de otras fuentes)
             $localResults = self::searchLocalConnectedCatalog($cleanQ, $platform);
             if (!empty($localResults)) {
@@ -639,6 +663,12 @@ class OttSyncService
 
         $rawResults = $this->searchViaJustWatch($cleanQuery, ['netflix']);
         if (empty($rawResults)) {
+            $cookies = self::resolveNetflixCookies();
+            if ($cookies) {
+                $rawResults = $this->searchNetflixInternal($cleanQuery, $cookies);
+            }
+        }
+        if (empty($rawResults)) {
             $rawResults = self::searchLocalConnectedCatalog($cleanQuery, 'netflix');
         }
 
@@ -671,8 +701,7 @@ class OttSyncService
     }
 
     /**
-     * Intenta buscar primero vía watchapi.netflix.com con cURL y, si falla o no devuelve resultados
-     * (o para el resto de plataformas en búsquedas globales), usa el endpoint público de JustWatch,
+     * Busca títulos globalmente o por plataformas usando el endpoint público GraphQL de JustWatch,
      * normalizando los resultados al formato esperado por OttRemoteCatalogExplorer.jsx.
      */
     public function searchViaJustWatch($query, ?array $platforms = null): array
@@ -683,7 +712,12 @@ class OttSyncService
         }
 
         $targetPlatforms = [];
-        $rawPlatforms = !empty($platforms) ? $platforms : ['netflix'];
+        if (!empty($platforms)) {
+            $rawPlatforms = $platforms;
+        } else {
+            $connected = self::getActiveConnectedPlatforms();
+            $rawPlatforms = !empty($connected) ? $connected : ['netflix', 'amazon_prime', 'disney_plus'];
+        }
         foreach ($rawPlatforms as $platform) {
             $norm = self::normalizePlatformKey((string) $platform) ?: strtolower(trim((string) $platform));
             if ($norm !== '' && !in_array($norm, $targetPlatforms, true)) {
@@ -691,72 +725,12 @@ class OttSyncService
             }
         }
         if (empty($targetPlatforms)) {
-            $targetPlatforms = ['netflix'];
+            $targetPlatforms = ['netflix', 'amazon_prime', 'disney_plus'];
         }
 
         $results = [];
         $seen = [];
-        $netflixResolved = false;
-
-        // 1. Intentar primero el endpoint watchapi.netflix.com vía cURL (sin cookies)
-        if (in_array('netflix', $targetPlatforms, true)) {
-            $url = "https://watchapi.netflix.com/search/title?query=" . urlencode($cleanQ);
-
-            $ch = curl_init();
-            curl_setopt_array($ch, [
-                CURLOPT_URL            => $url,
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                CURLOPT_CONNECTTIMEOUT => 3,
-                CURLOPT_TIMEOUT        => 5,
-            ]);
-
-            $response = curl_exec($ch);
-            $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
-
-            $decoded = ($httpCode >= 200 && $httpCode < 300 && is_string($response) && $response !== '')
-                ? (json_decode($response, true) ?? [])
-                : [];
-
-            if (is_array($decoded) && !empty($decoded)) {
-                $normalizedWatchApi = $this->normalizeNetflixInternalResults($decoded, $cleanQ);
-                if (!empty($normalizedWatchApi)) {
-                    foreach ($normalizedWatchApi as $item) {
-                        $titleKey = mb_strtolower((string) ($item['title'] ?? '')) . '_' . ($item['year'] ?? '');
-                        $idKey = !empty($item['netflix_id']) ? 'nfx_' . $item['netflix_id'] : null;
-
-                        if (($idKey && isset($seen[$idKey])) || isset($seen[$titleKey])) {
-                            continue;
-                        }
-                        if ($idKey) {
-                            $seen[$idKey] = true;
-                        }
-                        $seen[$titleKey] = true;
-
-                        $item['source'] = 'watchapi';
-                        $results[] = $item;
-                    }
-
-                    if (!empty($results)) {
-                        $netflixResolved = true;
-                        if (count($targetPlatforms) === 1) {
-                            return $results;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Si falla watchapi.netflix.com (o faltan otras plataformas), usar el endpoint público de JustWatch
-        $justWatchPlatforms = array_values(array_filter(
-            $targetPlatforms,
-            fn(string $p) => !($p === 'netflix' && $netflixResolved)
-        ));
-
-        if (empty($justWatchPlatforms)) {
-            return $results;
-        }
+        $justWatchPlatforms = $targetPlatforms;
 
         $gql = 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 20) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }';
 
@@ -1016,9 +990,54 @@ class OttSyncService
         return $results;
     }
 
+    /**
+     * Búsqueda de respaldo usando el endpoint interno de Netflix (Shakti v2) con cookies de sesión.
+     */
     public function searchNetflixInternal($query, $cookies = ''): array
     {
-        return $this->searchViaJustWatch($query);
+        $cleanQ = trim((string) $query);
+        if ($cleanQ === '') {
+            return [];
+        }
+
+        $cookieHeader = trim((string) $cookies);
+        if ($cookieHeader === '') {
+            $cookieHeader = self::resolveNetflixCookies();
+        } else {
+            $cookieHeader = self::formatCookiesHeader($cookieHeader);
+        }
+
+        if ($cookieHeader === '') {
+            return [];
+        }
+
+        $ch = curl_init();
+        curl_setopt_array($ch, [
+            CURLOPT_URL            => 'https://www.netflix.com/api/shakti/v2/search?query=' . urlencode($cleanQ),
+            CURLOPT_HTTPHEADER     => [
+                'Cookie: ' . $cookieHeader,
+                'Accept: application/json',
+            ],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT        => 10,
+        ]);
+
+        $response = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($httpCode < 200 || $httpCode >= 300 || !is_string($response) || $response === '') {
+            return [];
+        }
+
+        $decoded = json_decode($response, true);
+        if (!is_array($decoded) || empty($decoded)) {
+            return [];
+        }
+
+        return $this->normalizeNetflixInternalResults($decoded, $cleanQ);
     }
 
     /**
@@ -2054,12 +2073,26 @@ class OttSyncService
             return [];
         }
 
-        $results = self::searchReal($cleanQuery, $provider);
+        $normalizedProvider = self::normalizePlatformKey($provider);
+        $platforms = ($normalizedProvider !== null && $provider !== 'all')
+            ? [$normalizedProvider]
+            : null;
+
+        // 1. Intentar buscar en JustWatch/TMDB primero (Global o por plataforma)
+        $results = $this->searchViaJustWatch($cleanQuery, $platforms);
+
+        // 2. Si no hay resultados globales, intentar con Netflix interno (como respaldo)
+        if (empty($results) && ($normalizedProvider === null || $normalizedProvider === 'netflix')) {
+            $cookies = self::resolveNetflixCookies();
+            if ($cookies) {
+                $results = $this->searchNetflixInternal($cleanQuery, $cookies);
+            }
+        }
 
         if (!empty($filterType) && $filterType !== 'ALL') {
             $reqType = mb_strtolower($filterType, 'UTF-8');
             $results = array_values(array_filter($results, function ($item) use ($reqType) {
-                $itemType = mb_strtolower($item['type'] ?? '', 'UTF-8');
+                $itemType = mb_strtolower($item['type'] ?? $item['media_type'] ?? '', 'UTF-8');
                 return $itemType === $reqType;
             }));
         }

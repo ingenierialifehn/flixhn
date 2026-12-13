@@ -202,12 +202,8 @@ class OttSyncController extends Controller
         $sessionData = $this->resolveNetflixSession();
 
         try {
-            // Buscar contenido REAL devolviendo metadatos y URL /title/ (sin forzar /watch/)
-            if ($platform && OttSyncService::normalizePlatformKey((string) $platform) === 'netflix') {
-                $results = app(OttSyncService::class)->searchNetflix($query);
-            } else {
-                $results = OttSyncService::searchReal($query, $platform ? (string) $platform : null);
-            }
+            // Buscar contenido REAL vía OttSyncService::search() (JustWatch global primero, Netflix interno como respaldo)
+            $results = app(OttSyncService::class)->search($query, $platform ? (string) $platform : null);
 
             $viewData = [
                 'query'        => $query,
@@ -364,7 +360,13 @@ class OttSyncController extends Controller
         try {
             /** @var OttSyncService $service */
             $service = app(OttSyncService::class);
-            $results = $service->searchViaJustWatch($cleanQuery);
+            $results = $service->searchViaJustWatch($cleanQuery, ['netflix']);
+            if (empty($results)) {
+                $cookies = OttSyncService::resolveNetflixCookies();
+                if ($cookies) {
+                    $results = $service->searchNetflixInternal($cleanQuery, $cookies);
+                }
+            }
 
             $viewData = [
                 'query'        => $cleanQuery,

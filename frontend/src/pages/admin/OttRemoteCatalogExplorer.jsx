@@ -851,10 +851,11 @@ export default function OttRemoteCatalogExplorer({
     [extractNetflixNumericId, resolveTargetProvider, showToast]
   );
 
-  // Consulta al backend de búsqueda vía JustWatch (/api/v1/netflix/search-internal)
+  // Consulta al endpoint genérico de OTTSync (/api/v1/search)
   const handleSearch = useCallback(
-    async (query = '') => {
+    async (query = '', providerOverride = null) => {
       const cleanQuery = (query || '').trim();
+      const activeProvider = providerOverride !== null ? providerOverride : selectedProvider;
       setSearchNotice(null);
 
       if (!cleanQuery) {
@@ -866,9 +867,12 @@ export default function OttRemoteCatalogExplorer({
       setLoading(true);
 
       try {
-        const res = await api.get('/v1/netflix/search-internal', {
-          params: { query: cleanQuery },
-        });
+        const params = { q: cleanQuery };
+        if (activeProvider && activeProvider !== 'all') {
+          params.platform = activeProvider;
+        }
+
+        const res = await api.get('/v1/search', { params });
 
         if (res?.data?.message) {
           setSearchNotice(res.data.message);
@@ -968,34 +972,34 @@ export default function OttRemoteCatalogExplorer({
         setLoading(false);
       }
     },
-    [sanitizeTitleKey, startWorkerPolling]
+    [selectedProvider, sanitizeTitleKey, startWorkerPolling]
   );
 
   // Búsqueda en tiempo real con debounce
   useEffect(() => {
     const clean = (searchQuery || '').trim();
     const timer = setTimeout(() => {
-      handleSearch(clean);
+      handleSearch(clean, selectedProvider);
     }, clean ? 350 : 0);
     return () => clearTimeout(timer);
-  }, [searchQuery, handleSearch]);
+  }, [searchQuery, selectedProvider, handleSearch]);
 
   // Manejador del submit de búsqueda (Enter o Clic en Lupa)
   const handleSearchSubmit = (e) => {
     if (e) e.preventDefault();
-    handleSearch(searchQuery);
+    handleSearch(searchQuery, selectedProvider);
   };
 
   // Click en Chip de sugerencia
   const handleSelectChip = (chipTitle) => {
     setSearchQuery(chipTitle);
-    handleSearch(chipTitle);
+    handleSearch(chipTitle, selectedProvider);
   };
 
   // Limpiar búsqueda
   const handleClearSearch = () => {
     setSearchQuery('');
-    handleSearch('');
+    handleSearch('', selectedProvider);
   };
 
   // Abrir modal de confirmación o lanzar descarga
@@ -1205,12 +1209,12 @@ export default function OttRemoteCatalogExplorer({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Buscar en Netflix vía JustWatch (ej: The Witcher, Stranger Things)..."
+              placeholder="Buscar en plataformas OTT (ej: The Witcher, Stranger Things)..."
               className="w-full pl-10 pr-10 py-3 bg-[#111827]/80 border border-zinc-800 rounded-xl text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 transition-all shadow-inner"
             />
             {loading && (
               <div className="absolute inset-y-0 right-10 flex items-center pointer-events-none">
-                <span className="text-[11px] font-mono text-zinc-400 animate-pulse mr-1">Buscando en JustWatch...</span>
+                <span className="text-[11px] font-mono text-zinc-400 animate-pulse mr-1">Buscando en catálogo OTT...</span>
               </div>
             )}
             {searchQuery && (
