@@ -285,16 +285,32 @@ class OttSyncService
             return self::executePlatformSearch($cleanQuery, $normalized);
         }
 
-        // Si no se especificó plataforma (es null o 'all'), buscar EXCLUSIVAMENTE en las plataformas
-        // conectadas en admin/ott-sync (por defecto: netflix, amazon_prime, disney_plus)
-        $connected = self::getActiveConnectedPlatforms();
-        $targetPlatforms = !empty($connected) ? $connected : ['netflix', 'amazon_prime', 'disney_plus'];
-
-        return self::searchRemoteOttCatalogMulti($cleanQuery, $targetPlatforms);
+        // Si no se especificó plataforma (es null o 'all'), buscar en las plataformas conectadas
+        // usando searchAllPlatforms (watchapi.netflix.com con respaldo al endpoint público de JustWatch)
+        return self::searchAllPlatforms($cleanQuery);
     }
 
     /**
-     * Búsqueda paralela ultra-rápida vía GraphQL Http::pool en todas las plataformas principales
+     * Búsqueda global en todas las plataformas conectadas usando searchViaJustWatch
+     * (intenta watchapi.netflix.com y, si falla, recurre al endpoint público de JustWatch).
+     */
+    public static function searchAllPlatforms(string $query, ?array $platforms = null): array
+    {
+        $cleanQ = trim($query);
+        if ($cleanQ === '') {
+            return [];
+        }
+
+        if (empty($platforms)) {
+            $connected = self::getActiveConnectedPlatforms();
+            $platforms = !empty($connected) ? $connected : ['netflix', 'amazon_prime', 'disney_plus'];
+        }
+
+        return self::searchRemoteOttCatalogMulti($cleanQ, $platforms);
+    }
+
+    /**
+     * Búsqueda global multi-plataforma delegada a searchViaJustWatch (watchapi + respaldo JustWatch público)
      */
     public static function searchRemoteOttCatalogMulti(string $query, array $platforms): array
     {
@@ -303,143 +319,12 @@ class OttSyncService
             return [];
         }
 
-        $gql = 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 15) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }';
-
-        $responses = [];
         try {
-            $responses = Http::pool(function ($pool) use ($platforms, $cleanQ, $gql) {
-                $reqs = [];
-                foreach ($platforms as $platform) {
-                    $normPlatform = self::normalizePlatformKey($platform) ?: $platform;
-                    $pkg = self::resolvePlatformPackageKey($normPlatform);
-                    $country = self::resolveCountryForPlatform($normPlatform);
-
-                    $reqs[$normPlatform] = $pool->as($normPlatform)
-                        ->timeout(8)
-                        ->withHeaders([
-                            'Content-Type' => 'application/json',
-                            'User-Agent'   => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                        ])
-                        ->post('https://apis.justwatch.com/graphql', [
-                            'query'     => $gql,
-                            'variables' => [
-                                'country'      => $country,
-                                'searchFilter' => [
-                                    'searchQuery' => $cleanQ,
-                                    'packages'    => [$pkg],
-                                ],
-                            ],
-                        ]);
-                }
-                return $reqs;
-            });
+            return (new self())->searchViaJustWatch($cleanQ, $platforms);
         } catch (\Throwable $e) {
-            Log::warning("searchRemoteOttCatalogMulti Http::pool exception: " . $e->getMessage());
+            Log::warning("searchRemoteOttCatalogMulti exception: " . $e->getMessage());
+            return [];
         }
-
-        $aggregatedResults = [];
-        $seen = [];
-
-        foreach ($responses as $normPlatform => $resp) {
-            if (!$resp || !method_exists($resp, 'successful') || !$resp->successful()) {
-                continue;
-            }
-
-            $edges = data_get($resp->json(), 'data.popularTitles.edges', []);
-            if (!is_array($edges)) {
-                continue;
-            }
-
-            foreach ($edges as $edge) {
-                $node = $edge['node'] ?? null;
-                if (!$node) continue;
-
-                $content = $node['content'] ?? [];
-                $title = trim((string)($content['title'] ?? ''));
-                if ($title === '') continue;
-
-                $origTitle = (string)($content['originalTitle'] ?? $title);
-
-                // Filtrar resultados no relacionados que JustWatch a veces incluye como populares
-                $cleanQNorm = self::removeDiacritics($cleanQ);
-                $stopWords = ['el', 'la', 'los', 'las', 'de', 'del', 'en', 'y', 'a', 'que', 'nos', 'un', 'una', 'por', 'con', 'para', 'se', 'al', 'lo', 'como', 'mas', 'pero', 'sus', 'le', 'ya', 'o', 'este', 'si', 'porque', 'esta', 'the', 'of', 'and', 'in', 'on', 'at', 'to', 'for'];
-                $allTokens = array_values(array_filter(preg_split('/\s+/u', $cleanQNorm), fn($t) => mb_strlen($t) >= 2));
-                $sigTokens = array_values(array_filter($allTokens, fn($t) => mb_strlen($t) >= 3 && !in_array($t, $stopWords, true)));
-                if (empty($sigTokens)) {
-                    $sigTokens = $allTokens;
-                }
-
-                if (!empty($sigTokens)) {
-                    $tNorm = self::removeDiacritics($title);
-                    $origNorm = self::removeDiacritics($origTitle);
-                    $matchesQuery = str_contains($tNorm, $cleanQNorm) || str_contains($origNorm, $cleanQNorm);
-                    if (!$matchesQuery) {
-                        $matchedCount = 0;
-                        foreach ($sigTokens as $token) {
-                            if (str_contains($tNorm, $token) || str_contains($origNorm, $token)) {
-                                $matchedCount++;
-                            }
-                        }
-                        $required = count($sigTokens) <= 2 ? count($sigTokens) : max(2, count($sigTokens) - 1);
-                        $matchesQuery = ($matchedCount >= $required);
-                    }
-                    if (!$matchesQuery) continue;
-                }
-
-                $key = mb_strtolower($title) . '_' . ($content['originalReleaseYear'] ?? '');
-                if (isset($seen[$key])) continue;
-                $seen[$key] = true;
-                $objectId = (string)($node['objectId'] ?? $node['id'] ?? uniqid());
-                $objType = strtolower((string)($node['objectType'] ?? 'movie'));
-                $mediaType = str_contains($objType, 'show') || str_contains($objType, 'series') || $objType === 'tv' ? 'series' : 'movie';
-                $year = (int)($content['originalReleaseYear'] ?? date('Y'));
-                $desc = (string)($content['shortDescription'] ?? '');
-
-                $posterUrl = (string)($content['posterUrl'] ?? '');
-                $poster = '';
-                if ($posterUrl !== '') {
-                    $poster = 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $posterUrl);
-                }
-
-                $offerLinks = self::extractOfferUrlsFromNode($node, $normPlatform, $title, false);
-                $item = [
-                    'id'             => 'ott_' . $normPlatform . '_' . $objectId,
-                    'netflix_id'     => $offerLinks['netflix_id'] ?? null,
-                    'url'            => $offerLinks['web_url'],
-                    'title_url'      => $offerLinks['web_url'],
-                    'web_url'        => $offerLinks['web_url'],
-                    'app_url'        => $offerLinks['app_url'],
-                    'unique_id'      => 'ott_' . $normPlatform . '_' . $objectId,
-                    'title'          => $title,
-                    'name'           => $title,
-                    'original_title' => $origTitle,
-                    'type'           => $mediaType,
-                    'media_type'     => $mediaType,
-                    'year'           => $year,
-                    'release_year'   => $year,
-                    'poster'         => $poster,
-                    'poster_url'     => $poster,
-                    'backdrop_url'   => $poster,
-                    'platform'       => $normPlatform,
-                    'provider'       => $normPlatform,
-                    'overview'       => $desc,
-                    'synopsis'       => $desc,
-                    'description'    => $desc,
-                    'status'         => 'remote_catalog',
-                    'available'      => false,
-                    'is_ott'         => true,
-                    'is_downloaded'  => false,
-                    'is_already_downloaded' => false,
-                    'is_available_locally' => false,
-                    'localFilePath'  => null,
-                ];
-
-                self::crossReferenceAvailability($item);
-                $aggregatedResults[] = $item;
-            }
-        }
-
-        return $aggregatedResults;
     }
 
     protected static function executePlatformSearch(string $query, string $platform): array
@@ -450,8 +335,8 @@ class OttSyncService
         }
 
         try {
-            // 1. Buscar en el catálogo remoto REAL de la plataforma conectada (Netflix, Disney+, etc.)
-            $remoteResults = self::searchRemoteOttCatalog($cleanQ, $platform);
+            // 1. Buscar en el catálogo remoto REAL usando searchViaJustWatch (watchapi + respaldo JustWatch)
+            $remoteResults = (new self())->searchViaJustWatch($cleanQ, [$platform]);
             if (!empty($remoteResults)) {
                 return $remoteResults;
             }
@@ -752,7 +637,7 @@ class OttSyncService
             return [];
         }
 
-        $rawResults = self::searchRemoteOttCatalog($cleanQuery, 'netflix');
+        $rawResults = $this->searchViaJustWatch($cleanQuery, ['netflix']);
         if (empty($rawResults)) {
             $rawResults = self::searchLocalConnectedCatalog($cleanQuery, 'netflix');
         }
@@ -786,61 +671,221 @@ class OttSyncService
     }
 
     /**
-     * Busca títulos usando la API pública de JustWatch (sin necesidad de cookies)
-     * y normaliza los resultados al formato esperado por OttRemoteCatalogExplorer.jsx.
+     * Intenta buscar primero vía watchapi.netflix.com con cURL y, si falla o no devuelve resultados
+     * (o para el resto de plataformas en búsquedas globales), usa el endpoint público de JustWatch,
+     * normalizando los resultados al formato esperado por OttRemoteCatalogExplorer.jsx.
      */
-    public function searchViaJustWatch($query): array
+    public function searchViaJustWatch($query, ?array $platforms = null): array
     {
         $cleanQ = trim((string) $query);
         if ($cleanQ === '') {
             return [];
         }
 
-        $country = self::resolveCountryForPlatform('netflix');
-        $gql = 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 20) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }';
+        $targetPlatforms = [];
+        $rawPlatforms = !empty($platforms) ? $platforms : ['netflix'];
+        foreach ($rawPlatforms as $platform) {
+            $norm = self::normalizePlatformKey((string) $platform) ?: strtolower(trim((string) $platform));
+            if ($norm !== '' && !in_array($norm, $targetPlatforms, true)) {
+                $targetPlatforms[] = $norm;
+            }
+        }
+        if (empty($targetPlatforms)) {
+            $targetPlatforms = ['netflix'];
+        }
 
-        $fetchEdges = function (string $targetCountry) use ($cleanQ, $gql): array {
-            $payload = json_encode([
-                'query'     => $gql,
-                'variables' => [
-                    'country'      => $targetCountry,
-                    'searchFilter' => [
-                        'searchQuery' => $cleanQ,
-                        'packages'    => ['nfx'],
-                    ],
-                ],
-            ]);
+        $results = [];
+        $seen = [];
+        $netflixResolved = false;
+
+        // 1. Intentar primero el endpoint watchapi.netflix.com vía cURL (sin cookies)
+        if (in_array('netflix', $targetPlatforms, true)) {
+            $url = "https://watchapi.netflix.com/search/title?query=" . urlencode($cleanQ);
 
             $ch = curl_init();
             curl_setopt_array($ch, [
-                CURLOPT_URL            => 'https://apis.justwatch.com/graphql',
-                CURLOPT_POST           => true,
-                CURLOPT_POSTFIELDS     => $payload,
+                CURLOPT_URL            => $url,
                 CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_HTTPHEADER     => [
-                    'Content-Type: application/json',
-                    'Accept: application/json',
-                ],
-                CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                CURLOPT_TIMEOUT        => 10,
+                CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                CURLOPT_CONNECTTIMEOUT => 3,
+                CURLOPT_TIMEOUT        => 5,
             ]);
 
             $response = curl_exec($ch);
             $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
             curl_close($ch);
 
-            if ($httpCode !== 200 || !is_string($response) || $response === '') {
-                return [];
+            $decoded = ($httpCode >= 200 && $httpCode < 300 && is_string($response) && $response !== '')
+                ? (json_decode($response, true) ?? [])
+                : [];
+
+            if (is_array($decoded) && !empty($decoded)) {
+                $normalizedWatchApi = $this->normalizeNetflixInternalResults($decoded, $cleanQ);
+                if (!empty($normalizedWatchApi)) {
+                    foreach ($normalizedWatchApi as $item) {
+                        $titleKey = mb_strtolower((string) ($item['title'] ?? '')) . '_' . ($item['year'] ?? '');
+                        $idKey = !empty($item['netflix_id']) ? 'nfx_' . $item['netflix_id'] : null;
+
+                        if (($idKey && isset($seen[$idKey])) || isset($seen[$titleKey])) {
+                            continue;
+                        }
+                        if ($idKey) {
+                            $seen[$idKey] = true;
+                        }
+                        $seen[$titleKey] = true;
+
+                        $item['source'] = 'watchapi';
+                        $results[] = $item;
+                    }
+
+                    if (!empty($results)) {
+                        $netflixResolved = true;
+                        if (count($targetPlatforms) === 1) {
+                            return $results;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Si falla watchapi.netflix.com (o faltan otras plataformas), usar el endpoint público de JustWatch
+        $justWatchPlatforms = array_values(array_filter(
+            $targetPlatforms,
+            fn(string $p) => !($p === 'netflix' && $netflixResolved)
+        ));
+
+        if (empty($justWatchPlatforms)) {
+            return $results;
+        }
+
+        $gql = 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 20) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }';
+
+        $fetchJustWatchEdges = function (array $platformCountryMap) use ($cleanQ, $gql): array {
+            $edgesByPlatform = [];
+
+            if (count($platformCountryMap) === 1) {
+                foreach ($platformCountryMap as $normPlatform => $targetCountry) {
+                    $payload = json_encode([
+                        'query'     => $gql,
+                        'variables' => [
+                            'country'      => $targetCountry,
+                            'searchFilter' => [
+                                'searchQuery' => $cleanQ,
+                                'packages'    => [self::resolvePlatformPackageKey($normPlatform)],
+                            ],
+                        ],
+                    ]);
+
+                    $ch = curl_init();
+                    curl_setopt_array($ch, [
+                        CURLOPT_URL            => 'https://apis.justwatch.com/graphql',
+                        CURLOPT_POST           => true,
+                        CURLOPT_POSTFIELDS     => $payload,
+                        CURLOPT_RETURNTRANSFER => true,
+                        CURLOPT_HTTPHEADER     => [
+                            'Content-Type: application/json',
+                            'Accept: application/json',
+                        ],
+                        CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                        CURLOPT_TIMEOUT        => 10,
+                    ]);
+
+                    $response = curl_exec($ch);
+                    $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                    curl_close($ch);
+
+                    if ($httpCode === 200 && is_string($response) && $response !== '') {
+                        $data = json_decode($response, true) ?? [];
+                        $edges = $data['data']['popularTitles']['edges'] ?? [];
+                        $edgesByPlatform[$normPlatform] = is_array($edges) ? $edges : [];
+                    } else {
+                        $edgesByPlatform[$normPlatform] = [];
+                    }
+                }
+
+                return $edgesByPlatform;
             }
 
-            $data = json_decode($response, true);
-            $edges = $data['data']['popularTitles']['edges'] ?? [];
-            return is_array($edges) ? $edges : [];
+            $mh = curl_multi_init();
+            $handles = [];
+
+            foreach ($platformCountryMap as $normPlatform => $targetCountry) {
+                $payload = json_encode([
+                    'query'     => $gql,
+                    'variables' => [
+                        'country'      => $targetCountry,
+                        'searchFilter' => [
+                            'searchQuery' => $cleanQ,
+                            'packages'    => [self::resolvePlatformPackageKey($normPlatform)],
+                        ],
+                    ],
+                ]);
+
+                $ch = curl_init();
+                curl_setopt_array($ch, [
+                    CURLOPT_URL            => 'https://apis.justwatch.com/graphql',
+                    CURLOPT_POST           => true,
+                    CURLOPT_POSTFIELDS     => $payload,
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_HTTPHEADER     => [
+                        'Content-Type: application/json',
+                        'Accept: application/json',
+                    ],
+                    CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                    CURLOPT_TIMEOUT        => 10,
+                ]);
+
+                curl_multi_add_handle($mh, $ch);
+                $handles[$normPlatform] = $ch;
+            }
+
+            $active = null;
+            do {
+                $status = curl_multi_exec($mh, $active);
+                if ($active) {
+                    curl_multi_select($mh, 0.5);
+                }
+            } while ($active && $status === CURLM_OK);
+
+            foreach ($handles as $normPlatform => $ch) {
+                $response = curl_multi_getcontent($ch);
+                $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                curl_multi_remove_handle($mh, $ch);
+                curl_close($ch);
+
+                if ($httpCode === 200 && is_string($response) && $response !== '') {
+                    $data = json_decode($response, true) ?? [];
+                    $edges = $data['data']['popularTitles']['edges'] ?? [];
+                    $edgesByPlatform[$normPlatform] = is_array($edges) ? $edges : [];
+                } else {
+                    $edgesByPlatform[$normPlatform] = [];
+                }
+            }
+
+            curl_multi_close($mh);
+            return $edgesByPlatform;
         };
 
-        $edges = $fetchEdges($country);
-        if (empty($edges) && $country !== 'US') {
-            $edges = $fetchEdges('US');
+        $initialMap = [];
+        foreach ($justWatchPlatforms as $normPlatform) {
+            $initialMap[$normPlatform] = self::resolveCountryForPlatform($normPlatform);
+        }
+
+        $edgesByPlatform = $fetchJustWatchEdges($initialMap);
+
+        $fallbackMap = [];
+        foreach ($initialMap as $normPlatform => $targetCountry) {
+            if (empty($edgesByPlatform[$normPlatform]) && $targetCountry !== 'US') {
+                $fallbackMap[$normPlatform] = 'US';
+            }
+        }
+        if (!empty($fallbackMap)) {
+            $fallbackEdges = $fetchJustWatchEdges($fallbackMap);
+            foreach ($fallbackEdges as $normPlatform => $edges) {
+                if (!empty($edges)) {
+                    $edgesByPlatform[$normPlatform] = $edges;
+                }
+            }
         }
 
         $cleanQNorm = self::removeDiacritics($cleanQ);
@@ -852,112 +897,120 @@ class OttSyncService
         }
 
         // Normalizar resultados al formato que espera OttRemoteCatalogExplorer.jsx
-        $results = [];
-        $seen = [];
-
-        foreach ($edges as $edge) {
-            $node = $edge['node'] ?? null;
-            if (!is_array($node)) {
+        foreach ($justWatchPlatforms as $normPlatform) {
+            $edges = $edgesByPlatform[$normPlatform] ?? [];
+            if (!is_array($edges)) {
                 continue;
             }
 
-            $content = is_array($node['content'] ?? null) ? $node['content'] : [];
-            $title = trim((string) ($content['title'] ?? ''));
-            if ($title === '') {
-                continue;
-            }
-
-            $origTitle = trim((string) ($content['originalTitle'] ?? $title));
-
-            if (!empty($sigTokens)) {
-                $tNorm = self::removeDiacritics($title);
-                $origNorm = self::removeDiacritics($origTitle);
-                $matchesQuery = str_contains($tNorm, $cleanQNorm) || str_contains($origNorm, $cleanQNorm);
-                if (!$matchesQuery) {
-                    $matchedCount = 0;
-                    foreach ($sigTokens as $token) {
-                        if (str_contains($tNorm, $token) || str_contains($origNorm, $token)) {
-                            $matchedCount++;
-                        }
-                    }
-                    $required = count($sigTokens) <= 2 ? count($sigTokens) : max(2, count($sigTokens) - 1);
-                    $matchesQuery = ($matchedCount >= $required);
-                }
-                if (!$matchesQuery) {
+            foreach ($edges as $edge) {
+                $node = $edge['node'] ?? null;
+                if (!is_array($node)) {
                     continue;
                 }
+
+                $content = is_array($node['content'] ?? null) ? $node['content'] : [];
+                $title = trim((string) ($content['title'] ?? ''));
+                if ($title === '') {
+                    continue;
+                }
+
+                $origTitle = trim((string) ($content['originalTitle'] ?? $title));
+
+                if (!empty($sigTokens)) {
+                    $tNorm = self::removeDiacritics($title);
+                    $origNorm = self::removeDiacritics($origTitle);
+                    $matchesQuery = str_contains($tNorm, $cleanQNorm) || str_contains($origNorm, $cleanQNorm);
+                    if (!$matchesQuery) {
+                        $matchedCount = 0;
+                        foreach ($sigTokens as $token) {
+                            if (str_contains($tNorm, $token) || str_contains($origNorm, $token)) {
+                                $matchedCount++;
+                            }
+                        }
+                        $required = count($sigTokens) <= 2 ? count($sigTokens) : max(2, count($sigTokens) - 1);
+                        $matchesQuery = ($matchedCount >= $required);
+                    }
+                    if (!$matchesQuery) {
+                        continue;
+                    }
+                }
+
+                $offerLinks = self::extractOfferUrlsFromNode($node, $normPlatform, $title, false);
+                $netflixId = $normPlatform === 'netflix' ? ($offerLinks['netflix_id'] ?? null) : null;
+                $objectId = (string) ($node['objectId'] ?? $node['id'] ?? substr(md5($title), 0, 10));
+
+                $titleKey = mb_strtolower($title) . '_' . ($content['originalReleaseYear'] ?? '');
+                $idKey = $netflixId ? 'nfx_' . $netflixId : null;
+                if (($idKey && isset($seen[$idKey])) || isset($seen[$titleKey])) {
+                    continue;
+                }
+                if ($idKey) {
+                    $seen[$idKey] = true;
+                }
+                $seen[$titleKey] = true;
+
+                $objType = strtolower((string) ($node['objectType'] ?? 'movie'));
+                $mediaType = (str_contains($objType, 'show') || str_contains($objType, 'series') || $objType === 'tv')
+                    ? 'series'
+                    : 'movie';
+
+                $year = isset($content['originalReleaseYear']) ? (int) $content['originalReleaseYear'] : null;
+                $desc = trim((string) ($content['shortDescription'] ?? ''));
+
+                $posterPath = (string) ($content['posterUrl'] ?? '');
+                $poster = $posterPath !== ''
+                    ? 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $posterPath)
+                    : '';
+
+                $watchUrl = $netflixId
+                    ? "https://www.netflix.com/watch/{$netflixId}"
+                    : $offerLinks['web_url'];
+                $titleUrl = $netflixId
+                    ? "https://www.netflix.com/title/{$netflixId}"
+                    : $offerLinks['web_url'];
+                $appUrl = $netflixId
+                    ? "netflix://title/{$netflixId}"
+                    : $offerLinks['app_url'];
+                $uniqueId = 'ott_' . $normPlatform . '_' . ($netflixId ?: $objectId);
+
+                $item = [
+                    'id'                    => $netflixId ?: $uniqueId,
+                    'netflix_id'            => $netflixId,
+                    'unique_id'             => $uniqueId,
+                    'title'                 => $title,
+                    'name'                  => $title,
+                    'original_title'        => $origTitle,
+                    'type'                  => $mediaType,
+                    'media_type'            => $mediaType,
+                    'poster'                => $poster,
+                    'poster_url'            => $poster,
+                    'backdrop_url'          => $poster,
+                    'watch_url'             => $watchUrl,
+                    'url'                   => $titleUrl,
+                    'title_url'             => $titleUrl,
+                    'web_url'               => $watchUrl,
+                    'app_url'               => $appUrl,
+                    'year'                  => $year,
+                    'release_year'          => $year,
+                    'platform'              => $normPlatform,
+                    'provider'              => $normPlatform,
+                    'overview'              => $desc,
+                    'synopsis'              => $desc,
+                    'description'           => $desc,
+                    'status'                => 'remote_catalog',
+                    'source'                => 'justwatch',
+                    'available'             => false,
+                    'is_ott'                => true,
+                    'is_downloaded'         => false,
+                    'is_already_downloaded' => false,
+                    'is_available_locally'  => false,
+                    'localFilePath'         => null,
+                ];
+
+                self::crossReferenceAvailability($item);
+                $results[] = $item;
             }
-
-            $offerLinks = self::extractOfferUrlsFromNode($node, 'netflix', $title, false);
-            $netflixId = $offerLinks['netflix_id'] ?? null;
-            $objectId = (string) ($node['objectId'] ?? $node['id'] ?? substr(md5($title), 0, 10));
-
-            $dedupKey = $netflixId ?: (mb_strtolower($title) . '_' . ($content['originalReleaseYear'] ?? ''));
-            if (isset($seen[$dedupKey])) {
-                continue;
-            }
-            $seen[$dedupKey] = true;
-
-            $objType = strtolower((string) ($node['objectType'] ?? 'movie'));
-            $mediaType = (str_contains($objType, 'show') || str_contains($objType, 'series') || $objType === 'tv')
-                ? 'series'
-                : 'movie';
-
-            $year = isset($content['originalReleaseYear']) ? (int) $content['originalReleaseYear'] : null;
-            $desc = trim((string) ($content['shortDescription'] ?? ''));
-
-            $posterPath = (string) ($content['posterUrl'] ?? '');
-            $poster = $posterPath !== ''
-                ? 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $posterPath)
-                : '';
-
-            $watchUrl = $netflixId
-                ? "https://www.netflix.com/watch/{$netflixId}"
-                : $offerLinks['web_url'];
-            $titleUrl = $netflixId
-                ? "https://www.netflix.com/title/{$netflixId}"
-                : $offerLinks['web_url'];
-            $appUrl = $netflixId
-                ? "netflix://title/{$netflixId}"
-                : $offerLinks['app_url'];
-            $uniqueId = 'ott_netflix_' . ($netflixId ?: $objectId);
-
-            $item = [
-                'id'                    => $netflixId ?: $uniqueId,
-                'netflix_id'            => $netflixId,
-                'unique_id'             => $uniqueId,
-                'title'                 => $title,
-                'name'                  => $title,
-                'original_title'        => $origTitle,
-                'type'                  => $mediaType,
-                'media_type'            => $mediaType,
-                'poster'                => $poster,
-                'poster_url'            => $poster,
-                'backdrop_url'          => $poster,
-                'watch_url'             => $watchUrl,
-                'url'                   => $titleUrl,
-                'title_url'             => $titleUrl,
-                'web_url'               => $watchUrl,
-                'app_url'               => $appUrl,
-                'year'                  => $year,
-                'release_year'          => $year,
-                'platform'              => 'netflix',
-                'provider'              => 'netflix',
-                'overview'              => $desc,
-                'synopsis'              => $desc,
-                'description'           => $desc,
-                'status'                => 'remote_catalog',
-                'source'                => 'justwatch',
-                'available'             => false,
-                'is_ott'                => true,
-                'is_downloaded'         => false,
-                'is_already_downloaded' => false,
-                'is_available_locally'  => false,
-                'localFilePath'         => null,
-            ];
-
-            self::crossReferenceAvailability($item);
-            $results[] = $item;
         }
 
         return $results;
