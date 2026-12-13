@@ -785,11 +785,16 @@ class OttSyncService
         return $results;
     }
 
-    public function searchNetflixInternal($query, $cookies) {
+    public function searchViaJustWatch($query) {
+        // Usamos la API pública de JustWatch para encontrar los IDs de Netflix
+        $url = "https://watchapi.netflix.com/search/title?query=" . urlencode($query);
+
+        // O si prefieres usar el endpoint público de JustWatch.com:
+        // $url = "https://www.justwatch.com/search?query=" . urlencode($query);
+
         $ch = curl_init();
         curl_setopt_array($ch, [
-            CURLOPT_URL => "https://www.netflix.com/api/shakti/v2/search?query=" . urlencode($query),
-            CURLOPT_HTTPHEADER => ["Cookie: $cookies"],
+            CURLOPT_URL => $url,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         ]);
@@ -798,6 +803,31 @@ class OttSyncService
         curl_close($ch);
 
         return json_decode($response, true);
+    }
+
+    public function searchNetflixInternal($query, $cookies = '') {
+        $decoded = null;
+
+        if (!empty(trim((string) $cookies))) {
+            $ch = curl_init();
+            curl_setopt_array($ch, [
+                CURLOPT_URL => "https://www.netflix.com/api/shakti/v2/search?query=" . urlencode($query),
+                CURLOPT_HTTPHEADER => ["Cookie: $cookies"],
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+            ]);
+
+            $response = curl_exec($ch);
+            curl_close($ch);
+
+            $decoded = is_string($response) ? json_decode($response, true) : null;
+        }
+
+        if (is_array($decoded) && !empty($decoded)) {
+            return $decoded;
+        }
+
+        return $this->searchViaJustWatch($query);
     }
 
     /**
