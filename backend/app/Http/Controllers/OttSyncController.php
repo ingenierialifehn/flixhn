@@ -328,8 +328,8 @@ class OttSyncController extends Controller
     }
 
     /**
-     * Búsqueda directa usando OttSyncService::searchNetflixInternal($query, $cookies).
-     * Reemplaza el buscador genérico de OTTSync en la vista admin/ott-sync.
+     * Búsqueda directa de Netflix vía JustWatch pública (OttSyncService::searchViaJustWatch)
+     * sin depender de cookies de sesión.
      */
     public function searchNetflixInternal(Request $request, ?string $query = null)
     {
@@ -339,31 +339,32 @@ class OttSyncController extends Controller
         }
         $cleanQuery = trim((string) $rawQuery);
 
+        $isV1DirectRoute = $request->is('api/v1/netflix/search-internal');
+
         if ($cleanQuery === '') {
             if ($request->wantsJson() || $request->is('api/*')) {
+                if ($isV1DirectRoute) {
+                    return response()->json([]);
+                }
+
                 return response()->json([
                     'success'      => true,
-                    'source'       => 'netflix_internal',
+                    'source'       => 'justwatch',
                     'query'        => '',
-                    'has_cookies'  => OttSyncService::resolveNetflixCookies() !== '',
+                    'viewData'     => ['query' => '', 'results' => [], 'totalResults' => 0],
                     'results'      => [],
                     'totalResults' => 0,
-                    'raw'          => null,
                 ]);
             }
             return redirect()->route('admin.ott-sync.index');
         }
 
-        $overrideCookies = $request->input('cookies') ?: $request->header('X-Netflix-Cookies');
-        $cookies = OttSyncService::resolveNetflixCookies(is_string($overrideCookies) ? $overrideCookies : null);
-        $hasCookies = $cookies !== '';
         $sessionData = $this->resolveNetflixSession();
 
         try {
             /** @var OttSyncService $service */
             $service = app(OttSyncService::class);
-            $rawResponse = $service->searchNetflixInternal($cleanQuery, $cookies);
-            $results = $service->normalizeNetflixInternalResults($rawResponse, $cleanQuery);
+            $results = $service->searchViaJustWatch($cleanQuery);
 
             $viewData = [
                 'query'        => $cleanQuery,
@@ -372,18 +373,17 @@ class OttSyncController extends Controller
             ];
 
             if ($request->wantsJson() || $request->is('api/*')) {
+                if ($isV1DirectRoute) {
+                    return response()->json($results);
+                }
+
                 return response()->json([
                     'success'      => true,
-                    'source'       => 'netflix_internal',
+                    'source'       => 'justwatch',
                     'query'        => $cleanQuery,
-                    'has_cookies'  => $hasCookies,
                     'viewData'     => $viewData,
                     'results'      => $results,
                     'totalResults' => count($results),
-                    'raw'          => $rawResponse,
-                    'message'      => (!$hasCookies && empty($results))
-                        ? 'No se encontraron cookies de sesión de Netflix configuradas para searchNetflixInternal.'
-                        : null,
                 ]);
             }
 
@@ -406,17 +406,20 @@ class OttSyncController extends Controller
                 'sessionData'  => $sessionData,
                 'userName'     => $userName,
                 'totalWatched' => $totalWatched,
-                'status'       => $hasCookies || $sessionData ? 'connected' : 'disconnected',
+                'status'       => 'connected',
             ]);
         } catch (\Throwable $e) {
-            Log::error("searchNetflixInternal error: " . $e->getMessage());
+            Log::error("searchNetflixInternal (JustWatch) error: " . $e->getMessage());
 
             if ($request->wantsJson() || $request->is('api/*')) {
+                if ($isV1DirectRoute) {
+                    return response()->json([]);
+                }
+
                 return response()->json([
                     'success'      => false,
-                    'source'       => 'netflix_internal',
+                    'source'       => 'justwatch',
                     'query'        => $cleanQuery,
-                    'has_cookies'  => $hasCookies,
                     'results'      => [],
                     'totalResults' => 0,
                     'message'      => $e->getMessage(),

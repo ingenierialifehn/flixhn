@@ -851,8 +851,8 @@ export default function OttRemoteCatalogExplorer({
     [extractNetflixNumericId, resolveTargetProvider, showToast]
   );
 
-  // Consulta directa al buscador interno de Netflix (OttSyncService::searchNetflixInternal)
-  const fetchOttResults = useCallback(
+  // Consulta al backend de búsqueda vía JustWatch (/api/v1/netflix/search-internal)
+  const handleSearch = useCallback(
     async (query = '') => {
       const cleanQuery = (query || '').trim();
       setSearchNotice(null);
@@ -866,27 +866,38 @@ export default function OttRemoteCatalogExplorer({
       setLoading(true);
 
       try {
-        let res;
-        try {
-          res = await api.get('/admin/ott-sync/search-netflix-internal', {
-            params: { q: cleanQuery, query: cleanQuery },
-          });
-        } catch {
-          res = await api.get('/v1/netflix/search-internal', {
-            params: { q: cleanQuery, query: cleanQuery },
-          });
-        }
+        const res = await api.get('/v1/netflix/search-internal', {
+          params: { query: cleanQuery },
+        });
 
         if (res?.data?.message) {
           setSearchNotice(res.data.message);
         }
 
-        let data = [];
+        let rawItems = [];
         if (Array.isArray(res?.data)) {
-          data = res.data;
+          rawItems = res.data;
         } else if (res?.data?.results && Array.isArray(res.data.results)) {
-          data = res.data.results;
+          rawItems = res.data.results;
         }
+
+        const data = rawItems.map((entry) => {
+          const mediaType = entry.media_type || entry.type || 'movie';
+          const poster = entry.poster_url || entry.poster || '';
+          const provider = entry.provider || entry.platform || 'netflix';
+          const watchUrl = entry.watch_url || entry.web_url || entry.url || '';
+          return {
+            ...entry,
+            type: entry.type || mediaType,
+            media_type: mediaType,
+            poster: entry.poster || poster,
+            poster_url: poster,
+            provider,
+            platform: entry.platform || provider,
+            watch_url: watchUrl,
+            web_url: entry.web_url || watchUrl,
+          };
+        });
 
         if (data && data.length > 0) {
           // Cruzar con archivos .mp4 ya disponibles o en descarga en /var/www/html/storage/media/
@@ -949,7 +960,8 @@ export default function OttRemoteCatalogExplorer({
           setResults([]);
         }
         setSearchedOnce(true);
-      } catch (err) {
+      } catch (error) {
+        console.error('Error buscando:', error);
         setResults([]);
         setSearchedOnce(true);
       } finally {
@@ -963,27 +975,27 @@ export default function OttRemoteCatalogExplorer({
   useEffect(() => {
     const clean = (searchQuery || '').trim();
     const timer = setTimeout(() => {
-      fetchOttResults(clean);
+      handleSearch(clean);
     }, clean ? 350 : 0);
     return () => clearTimeout(timer);
-  }, [searchQuery, fetchOttResults]);
+  }, [searchQuery, handleSearch]);
 
   // Manejador del submit de búsqueda (Enter o Clic en Lupa)
   const handleSearchSubmit = (e) => {
     if (e) e.preventDefault();
-    fetchOttResults(searchQuery);
+    handleSearch(searchQuery);
   };
 
   // Click en Chip de sugerencia
   const handleSelectChip = (chipTitle) => {
     setSearchQuery(chipTitle);
-    fetchOttResults(chipTitle);
+    handleSearch(chipTitle);
   };
 
   // Limpiar búsqueda
   const handleClearSearch = () => {
     setSearchQuery('');
-    fetchOttResults('');
+    handleSearch('');
   };
 
   // Abrir modal de confirmación o lanzar descarga
@@ -1141,7 +1153,7 @@ export default function OttRemoteCatalogExplorer({
   // Filtrado en memoria por tipo de medio
   const filteredResults = useMemo(() => {
     if (mediaTypeFilter === 'all') return results;
-    return results.filter((item) => item.media_type === mediaTypeFilter);
+    return results.filter((item) => (item.media_type || item.type) === mediaTypeFilter);
   }, [results, mediaTypeFilter]);
 
   return (
@@ -1193,12 +1205,12 @@ export default function OttRemoteCatalogExplorer({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Buscar en Netflix Internal API (ej: The Witcher, Stranger Things)..."
+              placeholder="Buscar en Netflix vía JustWatch (ej: The Witcher, Stranger Things)..."
               className="w-full pl-10 pr-10 py-3 bg-[#111827]/80 border border-zinc-800 rounded-xl text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 transition-all shadow-inner"
             />
             {loading && (
               <div className="absolute inset-y-0 right-10 flex items-center pointer-events-none">
-                <span className="text-[11px] font-mono text-zinc-400 animate-pulse mr-1">Consultando Netflix Internal...</span>
+                <span className="text-[11px] font-mono text-zinc-400 animate-pulse mr-1">Buscando en JustWatch...</span>
               </div>
             )}
             {searchQuery && (
@@ -1322,7 +1334,7 @@ export default function OttRemoteCatalogExplorer({
       ) : filteredResults.length > 0 ? (
         <div className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4 transition-opacity duration-150 ${loading ? 'opacity-75' : 'opacity-100'}`}>
           {filteredResults.map((item) => {
-            const isSeries = item.media_type === 'series';
+            const isSeries = (item.media_type || item.type) === 'series';
 
                         // Comprobar si hay una tarea en curso o completada para este título
             const taskPool = (allTasks && allTasks.length > 0) ? allTasks : activeDownloadingTasks;
@@ -1386,7 +1398,7 @@ export default function OttRemoteCatalogExplorer({
                     className="relative aspect-[2/3] w-full rounded-lg overflow-hidden bg-zinc-900 border border-zinc-800/80 shadow-inner group cursor-pointer"
                   >
                     <img
-                      src={item.poster_url || `/api/media/poster?title=${encodeURIComponent(item.title)}`}
+                      src={item.poster_url || item.poster || `/api/media/poster?title=${encodeURIComponent(item.title)}`}
                       alt={item.title}
                       loading="lazy"
                       className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
