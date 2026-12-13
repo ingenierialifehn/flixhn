@@ -322,9 +322,11 @@ Route::middleware('auth:sanctum')->group(function () {
         });
 
         // Cuentas y Sincronización OTT (Netflix, Disney+, HBO Max, Prime Video, Apple TV+, Paramount+)
+        Route::match(['get', 'post'], '/ott-sync/search-netflix-internal', [OttSyncController::class, 'searchNetflixInternal']);
         Route::prefix('ott-providers')->group(function () {
             Route::get('/', [OttProviderController::class, 'index']);
             Route::get('/search', [OttProviderController::class, 'search']);
+            Route::match(['get', 'post'], '/search-netflix-internal', [OttSyncController::class, 'searchNetflixInternal']);
             Route::post('/extract-access', [OttProviderController::class, 'extractAccess']);
             Route::post('/save-access-json', [OttProviderController::class, 'saveAccessJson']);
             Route::post('/download', [OttProviderController::class, 'download']);
@@ -450,6 +452,7 @@ Route::post('/ingest/tasks/{id}/retry', [OttProviderController::class, 'retryTas
 
 // Búsqueda de metadatos y resultados OTT sin forzar URL de reproducción (/watch/)
 Route::get('/ottsync/search/{query}', [OttSyncController::class, 'search']);
+Route::match(['get', 'post'], '/ottsync/search-netflix-internal/{query?}', [OttSyncController::class, 'searchNetflixInternal']);
 // Resolución explícita de reproducción (/watch/) solo cuando el usuario solicita reproducir
 Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
@@ -459,6 +462,7 @@ Route::prefix('v1')->group(function () {
     Route::get('/tasks', [OttProviderController::class, 'tasks']);
     Route::get('/search', [OttSyncController::class, 'search']);
     Route::get('/netflix/search', [OttSyncController::class, 'searchNetflix']);
+    Route::match(['get', 'post'], '/netflix/search-internal', [OttSyncController::class, 'searchNetflixInternal']);
     Route::get('/{provider}/search', [OttSyncController::class, 'searchProvider']);
     Route::delete('/ott/cache', [OttSyncController::class, 'clearCache']);
     Route::post('/ott/cache/clear', [OttSyncController::class, 'clearCache']);

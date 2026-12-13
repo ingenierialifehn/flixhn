@@ -327,6 +327,106 @@ class OttSyncController extends Controller
         return response()->json($results);
     }
 
+    /**
+     * Búsqueda directa usando OttSyncService::searchNetflixInternal($query, $cookies).
+     * Reemplaza el buscador genérico de OTTSync en la vista admin/ott-sync.
+     */
+    public function searchNetflixInternal(Request $request, ?string $query = null)
+    {
+        $rawQuery = $query ?? $request->route('query');
+        if ($rawQuery === null || trim((string) $rawQuery) === '') {
+            $rawQuery = $request->input('q') ?: $request->input('query', '');
+        }
+        $cleanQuery = trim((string) $rawQuery);
+
+        if ($cleanQuery === '') {
+            if ($request->wantsJson() || $request->is('api/*')) {
+                return response()->json([
+                    'success'      => true,
+                    'source'       => 'netflix_internal',
+                    'query'        => '',
+                    'has_cookies'  => OttSyncService::resolveNetflixCookies() !== '',
+                    'results'      => [],
+                    'totalResults' => 0,
+                    'raw'          => null,
+                ]);
+            }
+            return redirect()->route('admin.ott-sync.index');
+        }
+
+        $overrideCookies = $request->input('cookies') ?: $request->header('X-Netflix-Cookies');
+        $cookies = OttSyncService::resolveNetflixCookies(is_string($overrideCookies) ? $overrideCookies : null);
+        $hasCookies = $cookies !== '';
+        $sessionData = $this->resolveNetflixSession();
+
+        try {
+            /** @var OttSyncService $service */
+            $service = app(OttSyncService::class);
+            $rawResponse = $service->searchNetflixInternal($cleanQuery, $cookies);
+            $results = $service->normalizeNetflixInternalResults($rawResponse, $cleanQuery);
+
+            $viewData = [
+                'query'        => $cleanQuery,
+                'results'      => $results,
+                'totalResults' => count($results),
+            ];
+
+            if ($request->wantsJson() || $request->is('api/*')) {
+                return response()->json([
+                    'success'      => true,
+                    'source'       => 'netflix_internal',
+                    'query'        => $cleanQuery,
+                    'has_cookies'  => $hasCookies,
+                    'viewData'     => $viewData,
+                    'results'      => $results,
+                    'totalResults' => count($results),
+                    'raw'          => $rawResponse,
+                    'message'      => (!$hasCookies && empty($results))
+                        ? 'No se encontraron cookies de sesión de Netflix configuradas para searchNetflixInternal.'
+                        : null,
+                ]);
+            }
+
+            $userName = $sessionData?->user_name
+                ?? ($sessionData?->session_metadata['user_name']
+                ?? 'Usuario Netflix');
+
+            $totalWatched = 0;
+            try {
+                if (Schema::hasTable('ott_contents')) {
+                    $totalWatched = OttContent::whereNotNull('local_file_path')->count();
+                }
+            } catch (\Throwable $e) {}
+
+            return view('admin.ott-sync.search-results', [
+                'viewData'     => $viewData,
+                'results'      => $results,
+                'totalResults' => count($results),
+                'sessionId'    => $sessionData?->id,
+                'sessionData'  => $sessionData,
+                'userName'     => $userName,
+                'totalWatched' => $totalWatched,
+                'status'       => $hasCookies || $sessionData ? 'connected' : 'disconnected',
+            ]);
+        } catch (\Throwable $e) {
+            Log::error("searchNetflixInternal error: " . $e->getMessage());
+
+            if ($request->wantsJson() || $request->is('api/*')) {
+                return response()->json([
+                    'success'      => false,
+                    'source'       => 'netflix_internal',
+                    'query'        => $cleanQuery,
+                    'has_cookies'  => $hasCookies,
+                    'results'      => [],
+                    'totalResults' => 0,
+                    'message'      => $e->getMessage(),
+                ], 500);
+            }
+
+            return redirect()->route('admin.ott-sync.index');
+        }
+    }
+
     public function searchProvider(Request $request, string $provider): JsonResponse
     {
         $query = trim((string) ($request->input('q') ?: $request->input('query', '')));

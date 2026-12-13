@@ -26,8 +26,10 @@
             }
         }
     </script>
-    <!-- Alpine.js para interactividad reactiva fluida -->
+    <!-- Alpine.js para interactividad reactiva fluida y Video.js para reproducción HLS -->
     <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.13.5/dist/cdn.min.js"></script>
+    <link href="https://vjs.zencdn.net/8.16.1/video-js.css" rel="stylesheet">
+    <script src="https://vjs.zencdn.net/8.16.1/video.min.js"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     <style>
         body {
@@ -416,14 +418,22 @@
                                 </div>
                             </template>
 
-                            <!-- ESTADO 3: "+ FlixGrab / Descargar" (Rojo/Naranja) -->
+                            <!-- ESTADO 3: "▶ Reproducir HLS (/watch/{ID})" + "+ FlixGrab / Descargar" -->
                             <template x-if="!item.is_already_downloaded && !item.is_downloading && item.status !== 'En Catálogo' && item.status !== 'Descargando'">
-                                <button type="button"
-                                        @click="startFlixGrabDownload(item)"
-                                        class="flex items-center justify-center gap-1.5 w-full py-1.5 px-2 rounded-[6px] text-xs font-bold bg-gradient-to-r from-rose-600 to-orange-600 hover:from-rose-500 hover:to-orange-500 text-white border border-orange-500/40 transition active:scale-95 cursor-pointer shadow-sm">
-                                    <i class="fa-solid fa-arrow-down text-[10px]"></i>
-                                    <span>+ FlixGrab / Descargar</span>
-                                </button>
+                                <div class="space-y-1.5">
+                                    <button type="button"
+                                            @click="playNormalizedWatch(item)"
+                                            class="flex items-center justify-center gap-1.5 w-full py-1.5 px-2 rounded-[6px] text-xs font-bold bg-sky-950/80 hover:bg-sky-900/90 text-sky-300 border border-sky-500/40 transition active:scale-95 cursor-pointer shadow-sm">
+                                        <i class="fa-solid fa-play text-sky-400 text-[10px]"></i>
+                                        <span>▶ Reproducir HLS</span>
+                                    </button>
+                                    <button type="button"
+                                            @click="startFlixGrabDownload(item)"
+                                            class="flex items-center justify-center gap-1.5 w-full py-1.5 px-2 rounded-[6px] text-xs font-bold bg-gradient-to-r from-rose-600 to-orange-600 hover:from-rose-500 hover:to-orange-500 text-white border border-orange-500/40 transition active:scale-95 cursor-pointer shadow-sm">
+                                        <i class="fa-solid fa-arrow-down text-[10px]"></i>
+                                        <span>+ FlixGrab / Descargar</span>
+                                    </button>
+                                </div>
                             </template>
                         </div>
                     </div>
@@ -585,12 +595,13 @@
                 </div>
             </div>
 
-            <!-- Contenedor del Video -->
+            <!-- Contenedor del Video (Video.js HLS / HTML5) -->
             <div class="relative aspect-video bg-black flex items-center justify-center">
                 <video x-ref="videoElement"
+                       id="ottSyncHlsVideoJs"
                        controls
                        autoplay
-                       class="w-full h-full object-contain"
+                       class="video-js vjs-big-play-centered w-full h-full object-contain"
                        :src="playerMedia.streamUrl">
                     Tu navegador no soporta la reproducción de video HTML5.
                 </video>
@@ -721,17 +732,21 @@
 
                 async performSearch() {
                     const q = (this.searchQuery || '').trim();
-                    const prov = this.selectedProvider !== 'all' ? this.selectedProvider : 'netflix';
+                    if (!q) {
+                        this.results = [];
+                        this.loading = false;
+                        return;
+                    }
                     this.loading = true;
 
                     try {
                         const params = new URLSearchParams({
                             q: q,
-                            platform: prov,
+                            query: q,
                             type: this.selectedType
                         });
 
-                        const url = `/api/v1/${prov}/search?${params.toString()}`;
+                        const url = `/api/v1/netflix/search-internal?${params.toString()}`;
                         const res = await fetch(url, { headers: { 'Accept': 'application/json' } });
 
                         if (res.ok) {
@@ -782,6 +797,62 @@
                     return [];
                 },
 
+                async playNormalizedWatch(item) {
+                    if (!item) return;
+                    let netflixId = item.netflix_id || '';
+                    if (!netflixId) {
+                        const raw = item.watch_url || item.url || item.web_url || item.id || '';
+                        const m = String(raw).match(/(?:(?:title|watch)\/|ott_netflix_|[?&]jbv=)(\d+)/i);
+                        if (m && m[1]) netflixId = m[1];
+                    }
+
+                    let watchUrl = item.watch_url || (netflixId ? `https://www.netflix.com/watch/${netflixId}` : '');
+                    if (netflixId) {
+                        try {
+                            const res = await fetch(`/api/ottsync/play/${encodeURIComponent(netflixId)}`, {
+                                headers: { 'Accept': 'application/json' }
+                            });
+                            if (res.ok) {
+                                const data = await res.json();
+                                if (data.watch_url || data.url) {
+                                    watchUrl = data.watch_url || data.url;
+                                }
+                            }
+                        } catch (e) {}
+                    }
+
+                    if (!watchUrl) {
+                        alert(`No se pudo resolver la URL /watch/{ID} para "${item.title || 'este título'}".`);
+                        return;
+                    }
+
+                    this.playerMedia = {
+                        title: item.title || 'Reproducción HLS',
+                        quality: item.quality || 'HLS / Watch',
+                        filePath: watchUrl,
+                        streamUrl: watchUrl
+                    };
+                    this.playerOpen = true;
+
+                    this.$nextTick(() => {
+                        if (typeof window.videojs === 'function') {
+                            if (!this._vjsPlayer) {
+                                this._vjsPlayer = window.videojs('ottSyncHlsVideoJs', {
+                                    controls: true,
+                                    autoplay: true,
+                                    preload: 'auto'
+                                });
+                            }
+                            this._vjsPlayer.src({ src: watchUrl, type: 'application/x-mpegURL' });
+                            this._vjsPlayer.play().catch(() => {});
+                        } else if (this.$refs.videoElement) {
+                            this.$refs.videoElement.src = watchUrl;
+                            this.$refs.videoElement.load();
+                            this.$refs.videoElement.play().catch(() => {});
+                        }
+                    });
+                },
+
                 playVideo(filePath) {
                     if (!filePath) {
                         console.warn('[FlixGrab] playVideo recibió un filePath vacío.');
@@ -816,6 +887,9 @@
                 },
 
                 closePlayer() {
+                    if (this._vjsPlayer) {
+                        this._vjsPlayer.pause();
+                    }
                     const video = this.$refs.videoElement;
                     if (video) {
                         video.pause();

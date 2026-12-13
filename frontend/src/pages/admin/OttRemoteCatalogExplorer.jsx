@@ -144,6 +144,7 @@ export default function OttRemoteCatalogExplorer({
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(false);
   const [searchedOnce, setSearchedOnce] = useState(false);
+  const [searchNotice, setSearchNotice] = useState(null);
 
   // Sincronizar selección de plataforma desde el padre si cambia
   useEffect(() => {
@@ -766,41 +767,118 @@ export default function OttRemoteCatalogExplorer({
       quality: item.quality || item.quality_available || '4K HDR On-Net',
       year: item.year || item.release_year,
       mediaType: item.type || item.media_type,
+      playbackMode: 'local',
     });
   }, [resolveTargetProvider]);
 
-  // Consulta de catálogo remoto al backend con fallback dinámico
+  /**
+   * Extrae el ID numérico de Netflix desde un resultado de búsqueda interna
+   * y pasa la URL normalizada /watch/{ID} al reproductor HLS (OttPlayerModal).
+   */
+  const extractNetflixNumericId = useCallback((item) => {
+    if (!item) return null;
+    if (item.netflix_id && /^\d+$/.test(String(item.netflix_id).trim())) {
+      return String(item.netflix_id).trim();
+    }
+    const urlCandidates = [item.watch_url, item.url, item.title_url, item.web_url, item.app_url];
+    for (const u of urlCandidates) {
+      if (typeof u === 'string') {
+        const m = u.match(/(?:netflix\.com\/(?:[^/?#]+\/)?(?:title|watch)\/|[?&]jbv=|netflix:\/\/title\/)(\d+)/i);
+        if (m && m[1]) return m[1];
+      }
+    }
+    const idCandidates = [item.id, item.unique_id];
+    for (const rawId of idCandidates) {
+      if (rawId) {
+        const m = String(rawId).match(/(\d{5,})/);
+        if (m && m[1]) return m[1];
+      }
+    }
+    return null;
+  }, []);
+
+  const handlePlayNormalizedWatch = useCallback(
+    async (item) => {
+      if (!item) return;
+
+      const netflixId = extractNetflixNumericId(item);
+      let normalizedWatchUrl =
+        item.watch_url ||
+        (netflixId ? `https://www.netflix.com/watch/${netflixId}` : null);
+
+      // Resolver /watch/{ID} normalizado desde el backend (/api/ottsync/play/{netflixId})
+      if (netflixId) {
+        try {
+          const playRes = await api.get(`/ottsync/play/${encodeURIComponent(netflixId)}`);
+          if (playRes?.data?.watch_url || playRes?.data?.url) {
+            normalizedWatchUrl = String(playRes.data.watch_url || playRes.data.url).trim();
+          }
+        } catch {
+          // Mantener la URL normalizada https://www.netflix.com/watch/{ID}
+        }
+      }
+
+      if (!normalizedWatchUrl) {
+        if (showToast) {
+          showToast('error', `No se pudo resolver el ID de Netflix para "${item.title}".`, 'URL /watch no disponible');
+        }
+        return;
+      }
+
+      const assignedProvider = resolveTargetProvider(item);
+      console.log('[FlixGrab] Reproduciendo resultado seleccionado en reproductor HLS:', {
+        title: item.title,
+        netflixId,
+        watchUrl: normalizedWatchUrl,
+      });
+
+      setActivePlayerMedia({
+        title: item.title,
+        original_title: item.original_title || item.title,
+        netflixId,
+        netflix_id: netflixId,
+        watchUrl: normalizedWatchUrl,
+        watch_url: normalizedWatchUrl,
+        streamUrl: normalizedWatchUrl,
+        poster: item.poster || item.poster_url,
+        provider: assignedProvider,
+        quality: item.quality || item.quality_available || 'HLS / Watch',
+        year: item.year || item.release_year,
+        mediaType: item.type || item.media_type,
+        playbackMode: 'hls',
+      });
+    },
+    [extractNetflixNumericId, resolveTargetProvider, showToast]
+  );
+
+  // Consulta directa al buscador interno de Netflix (OttSyncService::searchNetflixInternal)
   const fetchOttResults = useCallback(
     async (query = '') => {
       const cleanQuery = (query || '').trim();
-      setLoading(true);
+      setSearchNotice(null);
 
-      // Simular spinner de carga rápida (500ms) requerido
-      await new Promise((r) => setTimeout(r, 480));
+      if (!cleanQuery) {
+        setResults([]);
+        setLoading(false);
+        return;
+      }
+
+      setLoading(true);
 
       try {
         let res;
         try {
-          // 1. Intentar endpoint REST /api/v1/{provider}/search?q={query} o /api/v1/search para 'all'
-          if (selectedProvider && selectedProvider !== 'all') {
-            res = await api.get(`/v1/${selectedProvider}/search`, {
-              params: { q: cleanQuery || undefined, query: cleanQuery || undefined },
-            });
-          } else {
-            res = await api.get('/v1/search', {
-              params: { q: cleanQuery || undefined, query: cleanQuery || undefined },
-            });
-          }
-        } catch {
-          // 2. Fallback a /admin/ott-providers/search
-          res = await api.get('/admin/ott-providers/search', {
-            params: {
-              query: cleanQuery || undefined,
-              q: cleanQuery || undefined,
-              provider: selectedProvider !== 'all' ? selectedProvider : undefined,
-              platform: selectedProvider !== 'all' ? selectedProvider : undefined,
-            },
+          res = await api.get('/admin/ott-sync/search-netflix-internal', {
+            params: { q: cleanQuery, query: cleanQuery },
           });
+        } catch {
+          res = await api.get('/v1/netflix/search-internal', {
+            params: { q: cleanQuery, query: cleanQuery },
+          });
+        }
+
+        if (res?.data?.message) {
+          setSearchNotice(res.data.message);
         }
 
         let data = [];
@@ -878,7 +956,7 @@ export default function OttRemoteCatalogExplorer({
         setLoading(false);
       }
     },
-    [selectedProvider, sanitizeTitleKey, startWorkerPolling]
+    [sanitizeTitleKey, startWorkerPolling]
   );
 
   // Búsqueda en tiempo real con debounce
@@ -888,7 +966,7 @@ export default function OttRemoteCatalogExplorer({
       fetchOttResults(clean);
     }, clean ? 350 : 0);
     return () => clearTimeout(timer);
-  }, [searchQuery, selectedProvider, fetchOttResults]);
+  }, [searchQuery, fetchOttResults]);
 
   // Manejador del submit de búsqueda (Enter o Clic en Lupa)
   const handleSearchSubmit = (e) => {
@@ -1115,12 +1193,12 @@ export default function OttRemoteCatalogExplorer({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Escribe el nombre de la película o serie (ej: The Witcher, Stranger Things)..."
+              placeholder="Buscar en Netflix Internal API (ej: The Witcher, Stranger Things)..."
               className="w-full pl-10 pr-10 py-3 bg-[#111827]/80 border border-zinc-800 rounded-xl text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-red-500 focus:ring-1 focus:ring-red-500 transition-all shadow-inner"
             />
             {loading && (
               <div className="absolute inset-y-0 right-10 flex items-center pointer-events-none">
-                <span className="text-[11px] font-mono text-zinc-400 animate-pulse mr-1">Consultando OTT...</span>
+                <span className="text-[11px] font-mono text-zinc-400 animate-pulse mr-1">Consultando Netflix Internal...</span>
               </div>
             )}
             {searchQuery && (
@@ -1218,6 +1296,12 @@ export default function OttRemoteCatalogExplorer({
             <span>Series</span>
           </button>
         </div>
+        {searchNotice && (
+          <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{searchNotice}</span>
+          </div>
+        )}
       </form>
 
       {/* Cuadrícula de Resultados FlixGrab */}
@@ -1287,8 +1371,20 @@ export default function OttRemoteCatalogExplorer({
                 className="bg-[#141414] border border-zinc-800/90 hover:border-zinc-700 rounded-xl p-3 flex flex-col justify-between transition-all duration-200 group shadow-lg hover:shadow-black/70 relative overflow-hidden"
               >
                 <div>
-                  {/* Carátula vertical con badges */}
-                  <div className="relative aspect-[2/3] w-full rounded-lg overflow-hidden bg-zinc-900 border border-zinc-800/80 shadow-inner group">
+                  {/* Carátula vertical con badges (clic para reproducir URL /watch/{ID} en reproductor HLS) */}
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => handlePlayNormalizedWatch(item)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handlePlayNormalizedWatch(item);
+                      }
+                    }}
+                    title={`Seleccionar y reproducir "${item.title}" en reproductor HLS (/watch/{ID})`}
+                    className="relative aspect-[2/3] w-full rounded-lg overflow-hidden bg-zinc-900 border border-zinc-800/80 shadow-inner group cursor-pointer"
+                  >
                     <img
                       src={item.poster_url || `/api/media/poster?title=${encodeURIComponent(item.title)}`}
                       alt={item.title}
@@ -1299,6 +1395,13 @@ export default function OttRemoteCatalogExplorer({
                         e.target.src = `/api/media/poster?title=${encodeURIComponent(item.title)}`;
                       }}
                     />
+
+                    {/* Overlay interactivo de Play HLS al pasar el cursor */}
+                    <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                      <span className="w-12 h-12 rounded-full bg-[#E50914]/90 hover:bg-[#E50914] text-white flex items-center justify-center shadow-xl shadow-red-950/60 scale-95 group-hover:scale-100 transition-transform">
+                        <Play className="w-5 h-5 fill-white ml-0.5" />
+                      </span>
+                    </div>
 
                     {/* Gradientes */}
                     <div className="absolute inset-x-0 top-0 h-14 bg-gradient-to-b from-black/80 via-black/40 to-transparent pointer-events-none" />
@@ -1422,35 +1525,46 @@ export default function OttRemoteCatalogExplorer({
                       <span className="truncate">En Cola FlixGrab...</span>
                     </button>
                   ) : (
-                    // Estado 4: Botón Naranja/Rojo "Descargar" conectado a POST /api/download.php + acceso rápido al modal de URL/credenciales
-                    <div className="flex items-center gap-1.5">
+                    // Estado 4: Reproducir /watch/{ID} en reproductor HLS + Descargar + Credenciales
+                    <div className="space-y-1.5">
                       <button
                         type="button"
-                        disabled={Boolean(submittingTitles[String(item.id || item.unique_id || item.title)])}
-                        onClick={() => startFlixGrabDownload(item)}
-                        className="flex items-center justify-center gap-1.5 flex-1 min-w-0 py-2 px-2.5 rounded-lg text-xs font-bold transition-all shadow-md shadow-red-950/40 bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 text-white active:scale-95 disabled:opacity-60 disabled:cursor-wait cursor-pointer"
-                        title="Descargar video completo (.mp4) vía POST /api/download.php"
+                        onClick={() => handlePlayNormalizedWatch(item)}
+                        className="flex items-center justify-center gap-1.5 w-full py-1.5 px-2.5 rounded-lg text-xs font-bold transition-all shadow-md bg-sky-600/25 hover:bg-sky-600/40 text-sky-300 border border-sky-500/40 active:scale-95 cursor-pointer"
+                        title="Reproducir URL normalizada /watch/{ID} en reproductor HLS"
                       >
-                        {submittingTitles[String(item.id || item.unique_id || item.title)] ? (
-                          <>
-                            <RefreshCw className="w-3.5 h-3.5 text-white animate-spin shrink-0" />
-                            <span className="truncate">Descargando...</span>
-                          </>
-                        ) : (
-                          <>
-                            <DownloadCloud className="w-3.5 h-3.5 text-white shrink-0" />
-                            <span className="truncate">Descargar</span>
-                          </>
-                        )}
+                        <Play className="w-3.5 h-3.5 fill-sky-300 text-sky-300 shrink-0" />
+                        <span className="truncate">Reproducir HLS</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenAccessModal(item)}
-                        className="p-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-amber-400 border border-zinc-700/80 transition-colors shrink-0 cursor-pointer"
-                        title="Ver URL directa y credenciales de la plataforma"
-                      >
-                        <KeyRound className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={Boolean(submittingTitles[String(item.id || item.unique_id || item.title)])}
+                          onClick={() => startFlixGrabDownload(item)}
+                          className="flex items-center justify-center gap-1.5 flex-1 min-w-0 py-2 px-2.5 rounded-lg text-xs font-bold transition-all shadow-md shadow-red-950/40 bg-gradient-to-r from-[#E50914] to-orange-600 hover:from-red-600 hover:to-orange-500 text-white active:scale-95 disabled:opacity-60 disabled:cursor-wait cursor-pointer"
+                          title="Descargar video completo (.mp4) vía POST /api/download.php"
+                        >
+                          {submittingTitles[String(item.id || item.unique_id || item.title)] ? (
+                            <>
+                              <RefreshCw className="w-3.5 h-3.5 text-white animate-spin shrink-0" />
+                              <span className="truncate">Descargando...</span>
+                            </>
+                          ) : (
+                            <>
+                              <DownloadCloud className="w-3.5 h-3.5 text-white shrink-0" />
+                              <span className="truncate">Descargar</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenAccessModal(item)}
+                          className="p-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-amber-400 border border-zinc-700/80 transition-colors shrink-0 cursor-pointer"
+                          title="Ver URL directa y credenciales de la plataforma"
+                        >
+                          <KeyRound className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

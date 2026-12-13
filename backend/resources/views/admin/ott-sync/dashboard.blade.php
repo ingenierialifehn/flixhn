@@ -31,7 +31,7 @@
 
     <!-- Barra de Búsqueda Interactiva en Tiempo Real -->
     <div class="mb-8 bg-gray-900 p-4 rounded-xl border border-gray-800 shadow-md">
-        <form method="GET" action="{{ url('/admin/ott-sync/search') }}" class="flex flex-col sm:flex-row gap-3">
+        <form method="GET" action="{{ url('/admin/ott-sync/search-netflix-internal') }}" class="flex flex-col sm:flex-row gap-3">
             <div class="relative flex-grow">
                 <div class="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-gray-400">
                     <i class="fa-solid fa-magnifying-glass"></i>
@@ -85,10 +85,12 @@
                     }
                     $localFilePath = $item['local_file_path'] ?? ($item['filePath'] ?? '');
                     $itemTitle = $item['title'] ?? 'Título';
+                    $netflixId = $item['netflix_id'] ?? \App\Services\OttSyncService::extractNetflixIdFromUrl($item['watch_url'] ?? ($item['url'] ?? ($item['web_url'] ?? '')));
+                    $watchUrl = $item['watch_url'] ?? ($netflixId ? \App\Services\OttSyncService::buildWatchUrl($netflixId) : '');
                 @endphp
                 <!-- Tarjeta de Película/Serie con Datos Reales -->
                 <div class="bg-gray-800 rounded-xl overflow-hidden hover:shadow-lg transition-all duration-300 group relative border border-gray-700 hover:border-red-500/50 cursor-pointer flex flex-col justify-between" 
-                     onclick="playContent('{{ $localFilePath }}', '{{ addslashes($itemTitle) }}')">
+                     onclick="playContent('{{ addslashes($watchUrl) }}', '{{ addslashes($itemTitle) }}', '{{ addslashes((string) ($netflixId ?? '')) }}', '{{ addslashes($localFilePath) }}')">
                     
                     <div class="relative aspect-[2/3] w-full overflow-hidden bg-gray-900">
                         <!-- Poster Oficial de Netflix (si existe, sino imagen por defecto elegante) -->
@@ -166,19 +168,95 @@
 
 </div>
 
-<!-- Script para manejar reproducción -->
+<!-- Modal de Reproductor HLS (Video.js) para URL /watch/{ID} normalizada -->
+<link href="https://vjs.zencdn.net/8.16.1/video-js.css" rel="stylesheet" />
+<script src="https://vjs.zencdn.net/8.16.1/video.min.js"></script>
+
+<div id="hlsPlayerModal" class="hidden fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4" onclick="closeHlsModal()">
+    <div class="bg-gray-900 border border-gray-700 rounded-xl max-w-4xl w-full overflow-hidden shadow-2xl" onclick="event.stopPropagation()">
+        <div class="flex items-center justify-between px-5 py-3 bg-gray-950 border-b border-gray-800">
+            <div class="truncate">
+                <h3 id="hlsModalTitle" class="text-white font-bold text-sm truncate">Reproductor HLS</h3>
+                <p id="hlsModalUrl" class="text-xs text-gray-400 font-mono truncate"></p>
+            </div>
+            <div class="flex items-center gap-2">
+                <a id="hlsExternalLink" href="#" target="_blank" rel="noopener noreferrer"
+                   class="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-gray-200 rounded-lg text-xs font-semibold border border-gray-700">
+                    Abrir /watch
+                </a>
+                <button type="button" onclick="closeHlsModal()"
+                        class="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-bold">
+                    Cerrar
+                </button>
+            </div>
+        </div>
+        <div class="bg-black aspect-video">
+            <video id="netflixHlsVideoJs" class="video-js vjs-big-play-centered vjs-fluid" controls preload="auto"></video>
+        </div>
+    </div>
+</div>
+
+<!-- Script para manejar reproducción con Video.js (HLS) -->
 <script>
-    function playContent(filePath, title) {
-        if (!filePath || filePath === undefined || filePath === '') {
-            alert(`Ruta no definida para: ${title}. Verifica OttSyncService.`); 
+    let hlsVjsPlayer = null;
+
+    async function playContent(watchUrl, title, netflixId, filePath) {
+        let resolvedWatchUrl = (watchUrl || '').trim();
+
+        if (!resolvedWatchUrl && netflixId) {
+            try {
+                const res = await fetch(`/api/ottsync/play/${encodeURIComponent(netflixId)}`, {
+                    headers: { 'Accept': 'application/json' }
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    resolvedWatchUrl = data.watch_url || data.url || '';
+                }
+            } catch (e) {}
+            if (!resolvedWatchUrl) {
+                resolvedWatchUrl = `https://www.netflix.com/watch/${netflixId}`;
+            }
+        }
+
+        if (!resolvedWatchUrl && filePath) {
+            const cleanPath = filePath.replace(/^\/?storage\//, '').replace(/^\/var\/www\/html\/storage\//, '').replace(/^\/var\/www\/html\//, '');
+            resolvedWatchUrl = window.location.origin + '/storage/' + cleanPath;
+        }
+
+        if (!resolvedWatchUrl) {
+            alert(`No se encontró una URL /watch/{ID} normalizada para: ${title}.`);
             return;
         }
 
-        const cleanPath = filePath.replace(/^\/?storage\//, '').replace(/^\/var\/www\/html\/storage\//, '').replace(/^\/var\/www\/html\//, '');
-        const absolutePath = window.location.origin + '/storage/' + cleanPath;
+        document.getElementById('hlsModalTitle').textContent = title || 'Reproductor HLS';
+        document.getElementById('hlsModalUrl').textContent = resolvedWatchUrl;
+        document.getElementById('hlsExternalLink').href = resolvedWatchUrl;
+        document.getElementById('hlsPlayerModal').classList.remove('hidden');
 
-        // Opción 1: Abrir en nueva pestaña con título real del video desde backend
-        window.open(`${absolutePath}?t=${Date.now()}`, '_blank'); 
+        if (!hlsVjsPlayer && typeof window.videojs === 'function') {
+            hlsVjsPlayer = window.videojs('netflixHlsVideoJs', {
+                controls: true,
+                autoplay: true,
+                preload: 'auto',
+                fluid: true
+            });
+        }
+
+        if (hlsVjsPlayer) {
+            const isMp4 = /\.mp4(\?|$)/i.test(resolvedWatchUrl);
+            hlsVjsPlayer.src({
+                src: resolvedWatchUrl,
+                type: isMp4 ? 'video/mp4' : 'application/x-mpegURL'
+            });
+            hlsVjsPlayer.play().catch(() => {});
+        }
+    }
+
+    function closeHlsModal() {
+        if (hlsVjsPlayer) {
+            hlsVjsPlayer.pause();
+        }
+        document.getElementById('hlsPlayerModal').classList.add('hidden');
     }
 </script>
 

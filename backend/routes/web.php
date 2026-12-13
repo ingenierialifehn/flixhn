@@ -24,6 +24,7 @@ Route::match(['get', 'head'], '/stream/{id}', [MediaStreamController::class, 'st
 Route::prefix('admin/ott-sync')->name('admin.ott-sync.')->group(function () {
     Route::get('/', [OttSyncController::class, 'index'])->name('index');
     Route::get('/search', [OttSyncController::class, 'search'])->name('search');
+    Route::match(['get', 'post'], '/search-netflix-internal', [OttSyncController::class, 'searchNetflixInternal'])->name('search-netflix-internal');
     Route::get('/queue', [OttSyncController::class, 'queue'])->name('queue');
     Route::post('/download', [OttProviderController::class, 'download'])->name('download');
 });

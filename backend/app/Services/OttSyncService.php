@@ -785,6 +785,328 @@ class OttSyncService
         return $results;
     }
 
+    public function searchNetflixInternal($query, $cookies) {
+        $ch = curl_init();
+        curl_setopt_array($ch, [
+            CURLOPT_URL => "https://www.netflix.com/api/shakti/v2/search?query=" . urlencode($query),
+            CURLOPT_HTTPHEADER => ["Cookie: $cookies"],
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        ]);
+
+        $response = curl_exec($ch);
+        curl_close($ch);
+
+        return json_decode($response, true);
+    }
+
+    /**
+     * Convierte cookies en formato string, JSON (array de objetos o mapa) o Netscape cookies.txt
+     * en una cabecera HTTP válida "name=value; name2=value2".
+     */
+    protected static function formatCookiesHeader($rawCookies): string
+    {
+        if (empty($rawCookies)) {
+            return '';
+        }
+
+        if (is_array($rawCookies)) {
+            $pairs = [];
+            foreach ($rawCookies as $k => $entry) {
+                if (is_array($entry) && !empty($entry['name']) && isset($entry['value'])) {
+                    $pairs[] = trim((string) $entry['name']) . '=' . trim((string) $entry['value']);
+                } elseif (is_string($k) && (is_scalar($entry) || $entry === '')) {
+                    $pairs[] = trim($k) . '=' . trim((string) $entry);
+                }
+            }
+            return implode('; ', array_unique($pairs));
+        }
+
+        $str = trim((string) $rawCookies);
+        if ($str === '') {
+            return '';
+        }
+
+        // Si es JSON (ej. exportado por auth_worker / Playwright o EditThisCookie)
+        if (str_starts_with($str, '[') || str_starts_with($str, '{')) {
+            $decoded = json_decode($str, true);
+            if (is_array($decoded)) {
+                return self::formatCookiesHeader($decoded);
+            }
+        }
+
+        // Si es formato Netscape cookies.txt (7 columnas separadas por tabulador)
+        if (str_contains($str, "\t") && str_contains($str, "\n")) {
+            $pairs = [];
+            foreach (preg_split('/\r\n|\r|\n/', $str) as $line) {
+                $line = trim($line);
+                if ($line === '' || str_starts_with($line, '#')) {
+                    continue;
+                }
+                $cols = explode("\t", $line);
+                if (count($cols) >= 7 && trim($cols[5]) !== '') {
+                    $pairs[] = trim($cols[5]) . '=' . trim($cols[6]);
+                }
+            }
+            if (!empty($pairs)) {
+                return implode('; ', array_unique($pairs));
+            }
+        }
+
+        // Cadena de cabecera Cookie directa (eliminar prefijo "Cookie:" si existiera)
+        return trim(preg_replace('/^cookie\s*:\s*/i', '', $str));
+    }
+
+    /**
+     * Resuelve automáticamente las cookies de sesión activas de Netflix desde:
+     * 1. Parámetro explícito ($overrideCookies)
+     * 2. Credenciales cifradas en ott_provider_accounts
+     * 3. Archivo de cookies generado por auth_worker (/home/server01/MediaImporter/configs/Cookies/netflix.json)
+     * 4. Metadatos de sesión en ott_sessions
+     */
+    public static function resolveNetflixCookies(?string $overrideCookies = null): string
+    {
+        if ($overrideCookies !== null && trim($overrideCookies) !== '') {
+            $formatted = self::formatCookiesHeader($overrideCookies);
+            if ($formatted !== '') {
+                return $formatted;
+            }
+        }
+
+        $candidateFiles = [];
+
+        try {
+            if (Schema::hasTable('ott_provider_accounts')) {
+                $accounts = OttProviderAccount::whereIn('provider', ['netflix'])->get();
+                $account = $accounts->first(fn($a) => $a->status === 'connected' && $a->hasCredentials())
+                    ?? $accounts->first(fn($a) => $a->status === 'connected')
+                    ?? $accounts->first();
+
+                if ($account) {
+                    $creds = $account->getDecryptedCredentials() ?: [];
+                    if (!empty($creds['cookies'])) {
+                        $formatted = self::formatCookiesHeader($creds['cookies']);
+                        if ($formatted !== '') {
+                            return $formatted;
+                        }
+                    }
+
+                    $meta = is_array($account->session_metadata) ? $account->session_metadata : [];
+                    if (!empty($meta['cookies'])) {
+                        $formatted = self::formatCookiesHeader($meta['cookies']);
+                        if ($formatted !== '') {
+                            return $formatted;
+                        }
+                    }
+                    if (!empty($meta['cookies_file']) && is_string($meta['cookies_file'])) {
+                        $cookiesFile = trim($meta['cookies_file']);
+                        $candidateFiles[] = $cookiesFile;
+                        if (str_starts_with($cookiesFile, '/app/cookies/')) {
+                            $candidateFiles[] = '/home/server01/MediaImporter/configs/Cookies/' . basename($cookiesFile);
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::warning('resolveNetflixCookies account lookup error: ' . $e->getMessage());
+        }
+
+        $candidateFiles = array_values(array_unique(array_merge($candidateFiles, [
+            '/home/server01/MediaImporter/configs/Cookies/netflix.json',
+            '/home/server01/MediaImporter/configs/Cookies/netflix.txt',
+            storage_path('app/cookies/netflix.json'),
+            storage_path('app/cookies/netflix.txt'),
+        ])));
+
+        foreach ($candidateFiles as $filePath) {
+            try {
+                if (is_string($filePath) && $filePath !== '' && is_file($filePath) && is_readable($filePath)) {
+                    $contents = file_get_contents($filePath);
+                    $formatted = self::formatCookiesHeader($contents);
+                    if ($formatted !== '') {
+                        return $formatted;
+                    }
+                }
+            } catch (\Throwable $e) {}
+        }
+
+        try {
+            if (Schema::hasTable('ott_sessions')) {
+                $session = OttSession::where('provider', 'netflix')->latest()->first();
+                if ($session) {
+                    $meta = is_array($session->session_metadata) ? $session->session_metadata : [];
+                    if (!empty($meta['cookies'])) {
+                        $formatted = self::formatCookiesHeader($meta['cookies']);
+                        if ($formatted !== '') {
+                            return $formatted;
+                        }
+                    }
+                }
+            }
+        } catch (\Throwable $e) {}
+
+        return '';
+    }
+
+    /**
+     * Normaliza la respuesta JSON cruda de searchNetflixInternal (Shakti v2) al formato estándar de catálogo FlixHN.
+     */
+    public function normalizeNetflixInternalResults($rawResponse, string $query = ''): array
+    {
+        if (!is_array($rawResponse) || empty($rawResponse)) {
+            return [];
+        }
+
+        $candidates = [];
+
+        if (isset($rawResponse['videos']) && is_array($rawResponse['videos'])) {
+            $candidates = $rawResponse['videos'];
+        } elseif (isset($rawResponse['value']['videos']) && is_array($rawResponse['value']['videos'])) {
+            $candidates = $rawResponse['value']['videos'];
+        } elseif (isset($rawResponse['titles']) && is_array($rawResponse['titles'])) {
+            $candidates = $rawResponse['titles'];
+        } elseif (isset($rawResponse['results']) && is_array($rawResponse['results'])) {
+            $candidates = $rawResponse['results'];
+        } elseif (isset($rawResponse['data']['videos']) && is_array($rawResponse['data']['videos'])) {
+            $candidates = $rawResponse['data']['videos'];
+        } elseif (isset($rawResponse['data']['results']) && is_array($rawResponse['data']['results'])) {
+            $candidates = $rawResponse['data']['results'];
+        } elseif (isset($rawResponse['data']) && is_array($rawResponse['data']) && array_is_list($rawResponse['data'])) {
+            $candidates = $rawResponse['data'];
+        } elseif (array_is_list($rawResponse)) {
+            $candidates = $rawResponse;
+        }
+
+        $results = [];
+        $seen = [];
+
+        foreach ($candidates as $key => $entry) {
+            if (!is_array($entry)) {
+                continue;
+            }
+
+            $summary = isset($entry['summary']) && is_array($entry['summary']) ? $entry['summary'] : $entry;
+            $title = trim((string) (
+                $entry['title']
+                ?? $summary['title']
+                ?? $entry['name']
+                ?? $entry['jawSummary']['title']
+                ?? ''
+            ));
+
+            if ($title === '') {
+                continue;
+            }
+
+            $rawId = $entry['id']
+                ?? $summary['id']
+                ?? $entry['videoId']
+                ?? $entry['netflix_id']
+                ?? (is_numeric($key) && (int) $key > 1000 ? (string) $key : null);
+
+            $netflixId = $rawId !== null ? preg_replace('/\D+/', '', (string) $rawId) : null;
+            if ($netflixId === '') {
+                $netflixId = null;
+            }
+
+            $dedupKey = $netflixId ?: mb_strtolower($title);
+            if (isset($seen[$dedupKey])) {
+                continue;
+            }
+            $seen[$dedupKey] = true;
+
+            $rawType = (string) (
+                $summary['type']
+                ?? $entry['type']
+                ?? $entry['media_type']
+                ?? $entry['jawSummary']['type']
+                ?? ''
+            );
+            $mediaType = self::normalizeMediaType($rawType, $title);
+
+            $year = (int) (
+                $entry['releaseYear']
+                ?? $summary['releaseYear']
+                ?? $entry['year']
+                ?? $entry['jawSummary']['releaseYear']
+                ?? date('Y')
+            );
+
+            $overview = trim((string) (
+                $entry['synopsis']
+                ?? $entry['overview']
+                ?? $entry['description']
+                ?? $entry['jawSummary']['synopsis']
+                ?? $entry['contextualSynopsis']['text']
+                ?? ''
+            ));
+
+            $poster = '';
+            $boxartCandidates = [
+                $entry['poster_url'] ?? null,
+                $entry['poster'] ?? null,
+                $entry['boxart']['url'] ?? null,
+                $entry['boxarts']['_342x192']['jpg']['url'] ?? null,
+                $entry['boxarts']['_665x375']['jpg']['url'] ?? null,
+                $entry['jawSummary']['backgroundImage']['image_key'] ?? null,
+                $entry['jawSummary']['boxArt']['url'] ?? null,
+                $entry['artwork'][0]['url'] ?? null,
+            ];
+            foreach ($boxartCandidates as $cand) {
+                if (is_string($cand) && (str_starts_with($cand, 'http://') || str_starts_with($cand, 'https://'))) {
+                    $poster = $cand;
+                    break;
+                }
+            }
+
+            $titleUrl = $netflixId
+                ? "https://www.netflix.com/title/{$netflixId}"
+                : 'https://www.netflix.com/search?q=' . rawurlencode($title ?: $query);
+            $watchUrl = $netflixId ? self::buildWatchUrl($netflixId) : null;
+            $appUrl = $netflixId ? "netflix://title/{$netflixId}" : $titleUrl;
+            $uniqueId = 'ott_netflix_' . ($netflixId ?: substr(md5($title), 0, 10));
+
+            $item = [
+                'id'                    => $uniqueId,
+                'netflix_id'            => $netflixId,
+                'unique_id'             => $uniqueId,
+                'url'                   => $titleUrl,
+                'title_url'             => $titleUrl,
+                'watch_url'             => $watchUrl,
+                'web_url'               => $titleUrl,
+                'app_url'               => $appUrl,
+                'title'                 => $title,
+                'name'                  => $title,
+                'original_title'        => (string) ($entry['originalTitle'] ?? $title),
+                'type'                  => $mediaType,
+                'media_type'            => $mediaType,
+                'year'                  => $year,
+                'release_year'          => $year,
+                'poster'                => $poster,
+                'poster_url'            => $poster,
+                'backdrop_url'          => $poster,
+                'platform'              => 'netflix',
+                'provider'              => 'netflix',
+                'overview'              => $overview,
+                'synopsis'              => $overview,
+                'description'           => $overview,
+                'status'                => 'remote_catalog',
+                'source'                => 'netflix_internal',
+                'available'             => false,
+                'is_ott'                => true,
+                'is_downloaded'         => false,
+                'is_already_downloaded' => false,
+                'is_available_locally'  => false,
+                'localFilePath'         => null,
+            ];
+
+            self::crossReferenceAvailability($item);
+            $results[] = $item;
+        }
+
+        return $results;
+    }
+
     /**
      * Extrae la URL oficial real y el deep-link nativo de la plataforma desde las ofertas JustWatch.
      * Por defecto ($forceWatchUrl = false) devuelve la URL de ficha (/title/) en Netflix para búsqueda;
