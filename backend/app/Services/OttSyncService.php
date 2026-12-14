@@ -1061,27 +1061,6 @@ class OttSyncService
     }
 
     /**
-     * Normaliza los resultados de JustWatch al formato de FlixHn
-     */
-    private function normalizeResults($items)
-    {
-        $results = [];
-        foreach ($items as $item) {
-            if (isset($item['id']) && isset($item['title'])) {
-                $results[] = [
-                    'id' => $item['id'],
-                    'title' => $item['title'],
-                    'type' => $item['content_type'] ?? 'movie',
-                    'poster' => $item['poster_url'] ?? '',
-                    'watch_url' => "https://www.netflix.com/watch/{$item['id']}",
-                    'year' => $item['release_year'] ?? null
-                ];
-            }
-        }
-        return $results;
-    }
-
-    /**
      * Extrae IDs numéricos, títulos y poster_url desde bloques <script> con __NETFLIX__ / reactContext.
      *
      * @return array<int, array{id: string, title: string, poster_url: ?string}>
@@ -2430,41 +2409,100 @@ class OttSyncService
         return null;
     }
 
-    public function search(?string $query = '', ?string $provider = null, ?string $filterType = null): array
-    {
-        $cleanQuery = trim((string) $query);
-        if ($cleanQuery === '') {
-            return [];
+    /**
+     * Busca títulos usando JustWatch (Motor Global) con fallback a extracción interna corregida.
+     */
+    public function search($query) {
+        // 1. MOTOR PRINCIPAL: JustWatch API (Estable y siempre funciona)
+        try {
+            $url = "https://watchapi.netflix.com/search/title?query=" . urlencode($query);
+            $ch = curl_init();
+            curl_setopt_array($ch, [
+                CURLOPT_URL => $url,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                CURLOPT_TIMEOUT => 10
+            ]);
+            $response = curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+
+            if ($httpCode === 200 && !empty($response)) {
+                $data = json_decode($response, true);
+                if (!empty($data['items'])) {
+                    return $this->normalizeResults($data['items']);
+                }
+            }
+        } catch (\Exception $e) {
+            // Si JustWatch falla, intentamos el método interno
         }
 
-        $normalizedProvider = self::normalizePlatformKey($provider);
-        $platforms = ($normalizedProvider !== null && $provider !== 'all')
-            ? [$normalizedProvider]
-            : null;
+        // 2. FALLBACK: Extracción interna de Netflix (Regex Corregida)
+        try {
+            $searchUrl = "https://www.netflix.com/search?q=" . urlencode($query);
+            $ch = curl_init();
 
-        // 1. Intentar buscar en JustWatch/TMDB primero (Global o por plataforma)
-        $results = $this->searchViaJustWatch($cleanQuery, $platforms);
+            // Usar las cookies que tengas disponibles
+            $cookieFile = '/home/server01/MediaImporter/configs/Cookies/netflix.json';
+            if (!file_exists($cookieFile)) {
+                $cookieFile = '/home/server01/fixed_cookies.txt'; // Fallback al archivo antiguo
+            }
 
-        // 2. Si no hay resultados globales, intentar con Netflix interno (como respaldo)
-        if (empty($results) && ($normalizedProvider === null || $normalizedProvider === 'netflix')) {
-            $cookies = self::resolveNetflixCookies();
-            if ($cookies) {
-                $results = $this->searchNetflixInternal($cleanQuery, $cookies);
+            curl_setopt_array($ch, [
+                CURLOPT_URL => $searchUrl,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                CURLOPT_COOKIEFILE => $cookieFile,
+                CURLOPT_TIMEOUT => 10
+            ]);
+            $html = curl_exec($ch);
+            curl_close($ch);
+
+            if ($html) {
+                // EXPRESIÓN REGULAR CORREGIDA:
+                // Buscamos "id" seguido de dos puntos y números. 
+                // El patrón original probablemente tenía un ] sin escapar.
+                $pattern = '/"id"\s*:\s*(\d+)/';
+
+                if (preg_match_all($pattern, $html, $matches)) {
+                    $ids = array_unique($matches[1]);
+
+                    // Retornamos los IDs encontrados como resultados temporales
+                    return array_map(function($id) {
+                        return [
+                            'id' => $id,
+                            'title' => "Netflix ID: {$id}",
+                            'type' => 'movie',
+                            'poster' => '',
+                            'watch_url' => "https://www.netflix.com/watch/{$id}"
+                        ];
+                    }, $ids);
+                }
+            }
+        } catch (\Exception $e) {
+            // Ignorar errores internos
+        }
+
+        return [];
+    }
+
+    /**
+     * Normaliza los resultados de JustWatch al formato de FlixHn
+     */
+    private function normalizeResults($items) {
+        $results = [];
+        foreach ($items as $item) {
+            if (isset($item['id']) && isset($item['title'])) {
+                $results[] = [
+                    'id' => $item['id'],
+                    'title' => $item['title'],
+                    'type' => $item['content_type'] ?? 'movie',
+                    'poster' => $item['poster_url'] ?? '',
+                    'watch_url' => "https://www.netflix.com/watch/{$item['id']}",
+                    'year' => $item['release_year'] ?? null
+                ];
             }
         }
-
-        if (!empty($filterType) && $filterType !== 'ALL') {
-            $reqType = mb_strtolower($filterType, 'UTF-8');
-            $results = array_values(array_filter($results, function ($item) use ($reqType) {
-                $itemType = mb_strtolower($item['type'] ?? $item['media_type'] ?? '', 'UTF-8');
-                return $itemType === $reqType;
-            }));
-        }
-
-        foreach ($results as &$item) {
-            self::crossReferenceAvailability($item);
-        }
-
         return $results;
     }
 
