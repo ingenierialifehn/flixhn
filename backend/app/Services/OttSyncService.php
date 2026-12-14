@@ -291,8 +291,8 @@ class OttSyncService
     }
 
     /**
-     * Búsqueda global en todas las plataformas conectadas usando JustWatch primero,
-     * con respaldo a Netflix interno si existen cookies activas.
+     * Búsqueda global en todas las plataformas OTT usando JustWatch primero,
+     * con respaldo a TMDb y catálogo local conectado.
      */
     public static function searchAllPlatforms(string $query, ?array $platforms = null): array
     {
@@ -301,23 +301,18 @@ class OttSyncService
             return [];
         }
 
-        if (empty($platforms)) {
-            $connected = self::getActiveConnectedPlatforms();
-            $platforms = !empty($connected) ? $connected : ['netflix', 'amazon_prime', 'disney_plus'];
-        }
-
         $service = new self();
         $results = $service->searchViaJustWatch($cleanQ, $platforms);
         if (!empty($results)) {
             return $results;
         }
 
-        $cookies = self::resolveNetflixCookies();
-        if ($cookies) {
-            return $service->searchNetflixInternal($cleanQ, $cookies);
+        $tmdbResults = $service->searchViaTmdb($cleanQ, null, null);
+        if (!empty($tmdbResults)) {
+            return $tmdbResults;
         }
 
-        return [];
+        return self::searchLocalConnectedCatalog($cleanQ, 'all');
     }
 
     /**
@@ -333,7 +328,7 @@ class OttSyncService
         try {
             return (new self())->searchViaJustWatch($cleanQ, $platforms);
         } catch (\Throwable $e) {
-            Log::warning("searchRemoteOttCatalogMulti exception: " . $e->getMessage());
+            Log::error("searchRemoteOttCatalogMulti exception: " . $e->getMessage());
             return [];
         }
     }
@@ -354,19 +349,14 @@ class OttSyncService
                 return $remoteResults;
             }
 
-            // 2. Si es Netflix y no hubo resultados en JustWatch, intentar Netflix interno (como respaldo)
-            if ($platform === 'netflix') {
-                $cookies = self::resolveNetflixCookies();
-                if ($cookies) {
-                    $internalResults = $service->searchNetflixInternal($cleanQ, $cookies);
-                    if (!empty($internalResults)) {
-                        return $internalResults;
-                    }
-                }
+            // 2. Respaldo con TMDb API si hay clave configurada
+            $tmdbResults = $service->searchViaTmdb($cleanQ, $platform, null);
+            if (!empty($tmdbResults)) {
+                return $tmdbResults;
             }
 
             // 3. Si no hubo coincidencias en el catálogo remoto, consultar títulos ya catalogados
-            // EXCLUSIVAMENTE para esa plataforma conectada (NUNCA mezclar títulos locales ni de otras fuentes)
+            // para esa plataforma conectada
             $localResults = self::searchLocalConnectedCatalog($cleanQ, $platform);
             if (!empty($localResults)) {
                 return $localResults;
@@ -375,7 +365,7 @@ class OttSyncService
             return [];
 
         } catch (\Throwable $e) {
-            Log::warning("OttSyncService executePlatformSearch exception [{$platform}]: " . $e->getMessage());
+            Log::error("OttSyncService executePlatformSearch exception [{$platform}]: " . $e->getMessage());
             return [];
         }
     }
@@ -420,8 +410,8 @@ class OttSyncService
             'prime_video'    => ['prv', 'amp', 'amz'],
             'apple_tv'       => ['atp', 'atv', 'itu'],
             'apple_tv_plus'  => ['atp', 'atv', 'itu'],
-            'paramount'      => ['pmp', 'pmt', 'pplus'],
-            'paramount_plus' => ['pmp', 'pmt', 'pplus'],
+            'paramount'      => ['pmp', 'ppp', 'ppa', 'ppe', 'pmt', 'pplus'],
+            'paramount_plus' => ['pmp', 'ppp', 'ppa', 'ppe', 'pmt', 'pplus'],
             'crunchyroll'    => ['cru'],
             'vix'            => ['vix'],
             'star_plus'      => ['srp'],
@@ -701,8 +691,324 @@ class OttSyncService
     }
 
     /**
-     * Busca títulos globalmente o por plataformas usando el endpoint público GraphQL de JustWatch,
-     * normalizando los resultados al formato esperado por OttRemoteCatalogExplorer.jsx.
+     * Construye una URL válida de póster CDN a partir del path devuelto por JustWatch.
+     */
+    protected static function formatJustWatchPosterUrl(?string $posterPath): string
+    {
+        $path = trim((string) $posterPath);
+        if ($path === '') {
+            return '';
+        }
+
+        if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
+            return str_replace(['{profile}', '.{format}', '{format}'], ['s592', '.jpg', 'jpg'], $path);
+        }
+
+        $formatted = str_replace(['{profile}/.{format}', '{profile}', '.{format}', '{format}'], ['s592/poster.jpg', 's592', '.jpg', 'jpg'], $path);
+        return 'https://images.justwatch.com/' . ltrim($formatted, '/');
+    }
+
+    /**
+     * Detecta la plataforma OTT real de un nodo JustWatch a partir de sus ofertas.
+     */
+    protected static function detectPlatformFromJustWatchNode(array $node, ?string $preferredPlatform = null): string
+    {
+        $offers = is_array($node['offers'] ?? null) ? $node['offers'] : [];
+
+        $packageToPlatform = [
+            'nfx'   => 'netflix',
+            'nfk'   => 'netflix',
+            'dnp'   => 'disney',
+            'mxx'   => 'hbo_max',
+            'hbm'   => 'hbo_max',
+            'max'   => 'hbo_max',
+            'hbo'   => 'hbo_max',
+            'prv'   => 'amazon_prime',
+            'amp'   => 'amazon_prime',
+            'amz'   => 'amazon_prime',
+            'atp'   => 'apple_tv',
+            'atv'   => 'apple_tv',
+            'itu'   => 'apple_tv',
+            'pmp'   => 'paramount',
+            'ppp'   => 'paramount',
+            'ppa'   => 'paramount',
+            'ppe'   => 'paramount',
+            'pmt'   => 'paramount',
+            'pplus' => 'paramount',
+            'cru'   => 'crunchyroll',
+            'vix'   => 'vix',
+        ];
+
+        if ($preferredPlatform !== null && $preferredPlatform !== '' && $preferredPlatform !== 'all') {
+            return self::toDbProviderKey(self::normalizePlatformKey($preferredPlatform) ?: $preferredPlatform);
+        }
+
+        $detected = [];
+        foreach ($offers as $offer) {
+            $short = strtolower((string) ($offer['package']['shortName'] ?? ''));
+            if ($short !== '' && isset($packageToPlatform[$short])) {
+                $detected[] = $packageToPlatform[$short];
+                continue;
+            }
+
+            $url = strtolower((string) ($offer['standardWebURL'] ?? ''));
+            if (str_contains($url, 'netflix.com')) {
+                $detected[] = 'netflix';
+            } elseif (str_contains($url, 'disneyplus.com')) {
+                $detected[] = 'disney';
+            } elseif (str_contains($url, 'max.com') || str_contains($url, 'hbomax.com')) {
+                $detected[] = 'hbo_max';
+            } elseif (str_contains($url, 'primevideo.com') || str_contains($url, 'amazon.com')) {
+                $detected[] = 'amazon_prime';
+            } elseif (str_contains($url, 'tv.apple.com') || str_contains($url, 'apple.com')) {
+                $detected[] = 'apple_tv';
+            } elseif (str_contains($url, 'paramountplus.com')) {
+                $detected[] = 'paramount';
+            } elseif (str_contains($url, 'crunchyroll.com')) {
+                $detected[] = 'crunchyroll';
+            }
+        }
+
+        // Priorizar las plataformas principales de FlixHN si hay múltiples ofertas
+        $priorityOrder = ['netflix', 'disney', 'hbo_max', 'amazon_prime', 'apple_tv', 'paramount', 'crunchyroll', 'vix'];
+        foreach ($priorityOrder as $candidate) {
+            if (in_array($candidate, $detected, true)) {
+                return $candidate;
+            }
+        }
+
+        return 'netflix';
+    }
+
+    /**
+     * Ejecuta una consulta GraphQL contra JustWatch con timeout seguro, withoutVerifying() para Docker
+     * y registro explícito en Log::error() ante cualquier fallo.
+     */
+    protected function queryJustWatchGraphQl(string $query, string $country = 'HN', ?array $packages = null, int $first = 25): array
+    {
+        $gql = 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!, $first: Int!) { popularTitles(country: $country, filter: $searchFilter, first: $first) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }';
+
+        $searchFilter = ['searchQuery' => $query];
+        if (!empty($packages)) {
+            $searchFilter['packages'] = array_values(array_unique($packages));
+        }
+
+        try {
+            $response = Http::timeout(12)
+                ->connectTimeout(5)
+                ->withoutVerifying()
+                ->acceptJson()
+                ->withHeaders([
+                    'Content-Type' => 'application/json',
+                    'User-Agent'   => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                ])
+                ->post('https://apis.justwatch.com/graphql', [
+                    'query'     => $gql,
+                    'variables' => [
+                        'country'      => $country,
+                        'searchFilter' => $searchFilter,
+                        'first'        => $first,
+                    ],
+                ]);
+
+            if (!$response->successful()) {
+                Log::error('OttSyncService::queryJustWatchGraphQl HTTP error', [
+                    'status'   => $response->status(),
+                    'country'  => $country,
+                    'packages' => $packages,
+                    'query'    => $query,
+                    'body'     => mb_substr((string) $response->body(), 0, 400),
+                ]);
+                return [];
+            }
+
+            $data = $response->json();
+            if (!empty($data['errors'])) {
+                Log::error('OttSyncService::queryJustWatchGraphQl GraphQL errors', [
+                    'country' => $country,
+                    'query'   => $query,
+                    'errors'  => $data['errors'],
+                ]);
+            }
+
+            $edges = $data['data']['popularTitles']['edges'] ?? [];
+            return is_array($edges) ? $edges : [];
+        } catch (\Throwable $e) {
+            Log::error('OttSyncService::queryJustWatchGraphQl exception: ' . $e->getMessage(), [
+                'country'  => $country,
+                'packages' => $packages,
+                'query'    => $query,
+            ]);
+            return [];
+        }
+    }
+
+    /**
+     * Respaldo de búsqueda con TMDb API cuando JustWatch no devuelve resultados.
+     * Lee TMDB_API_KEY desde config('flix.tmdb.api_key'), config('services.tmdb.api_key'), env o tabla plugins.
+     */
+    public function searchViaTmdb(string $query, ?string $platform = null, ?string $filterType = null): array
+    {
+        $cleanQ = trim($query);
+        if ($cleanQ === '') {
+            return [];
+        }
+
+        $apiKey = trim((string) (
+            config('flix.tmdb.api_key')
+            ?: config('services.tmdb.api_key')
+            ?: env('TMDB_API_KEY')
+            ?: env('FLIX_TMDB_API_KEY')
+            ?: ''
+        ));
+
+        if ($apiKey === '' || str_starts_with($apiKey, 'tmdb_live_key')) {
+            try {
+                if (Schema::hasTable('plugins')) {
+                    $plugin = Plugin::where('slug', 'themoviedb')->first();
+                    $pluginKey = trim((string) ($plugin?->settings['api_key'] ?? $plugin?->default_settings['api_key'] ?? ''));
+                    if ($pluginKey !== '' && !str_starts_with($pluginKey, 'tmdb_live_key')) {
+                        $apiKey = $pluginKey;
+                    }
+                }
+            } catch (\Throwable $e) {
+                Log::warning('OttSyncService::searchViaTmdb plugin lookup failed: ' . $e->getMessage());
+            }
+        }
+
+        if ($apiKey === '' || str_starts_with($apiKey, 'tmdb_live_key')) {
+            return [];
+        }
+
+        $baseUrl = rtrim((string) config('flix.tmdb.base_url', 'https://api.themoviedb.org/3'), '/');
+        $language = (string) config('flix.tmdb.language', 'es-ES');
+
+        $normFilter = strtolower(trim((string) $filterType));
+        $tmdbEndpoint = match ($normFilter) {
+            'movie', 'movies', 'pelicula', 'película', 'film' => '/search/movie',
+            'tv', 'series', 'serie', 'show', 'shows' => '/search/tv',
+            default => '/search/multi',
+        };
+
+        try {
+            $response = Http::timeout(10)
+                ->connectTimeout(5)
+                ->withoutVerifying()
+                ->acceptJson()
+                ->get($baseUrl . $tmdbEndpoint, [
+                    'api_key'       => $apiKey,
+                    'query'         => $cleanQ,
+                    'language'      => $language,
+                    'include_adult' => 'false',
+                    'page'          => 1,
+                ]);
+
+            if (!$response->successful()) {
+                Log::error('OttSyncService::searchViaTmdb HTTP error', [
+                    'status'   => $response->status(),
+                    'endpoint' => $tmdbEndpoint,
+                    'query'    => $cleanQ,
+                    'body'     => mb_substr((string) $response->body(), 0, 300),
+                ]);
+                return [];
+            }
+
+            $rawResults = $response->json('results', []);
+            if (!is_array($rawResults) || empty($rawResults)) {
+                return [];
+            }
+
+            $assignedPlatform = ($platform && $platform !== 'all')
+                ? self::toDbProviderKey(self::normalizePlatformKey($platform) ?: $platform)
+                : 'netflix';
+
+            $results = [];
+            foreach ($rawResults as $row) {
+                if (!is_array($row)) {
+                    continue;
+                }
+
+                $rawMediaType = strtolower((string) ($row['media_type'] ?? ($tmdbEndpoint === '/search/tv' ? 'tv' : 'movie')));
+                if ($rawMediaType === 'person') {
+                    continue;
+                }
+
+                $mediaType = in_array($rawMediaType, ['tv', 'series', 'show'], true) ? 'series' : 'movie';
+                $title = trim((string) ($row['title'] ?? $row['name'] ?? ''));
+                if ($title === '') {
+                    continue;
+                }
+
+                $origTitle = trim((string) ($row['original_title'] ?? $row['original_name'] ?? $title));
+                $releaseDate = (string) ($row['release_date'] ?? $row['first_air_date'] ?? '');
+                $year = preg_match('/^(\d{4})/', $releaseDate, $ym) ? (int) $ym[1] : null;
+                $posterPath = (string) ($row['poster_path'] ?? '');
+                $backdropPath = (string) ($row['backdrop_path'] ?? '');
+                $poster = $posterPath !== '' ? 'https://image.tmdb.org/t/p/w500' . $posterPath : '';
+                $backdrop = $backdropPath !== '' ? 'https://image.tmdb.org/t/p/w1280' . $backdropPath : $poster;
+                $overview = trim((string) ($row['overview'] ?? ''));
+                $tmdbId = (string) ($row['id'] ?? substr(md5($title), 0, 10));
+                $offerLinks = self::extractOfferUrlsFromNode([], $assignedPlatform, $title, false);
+                $uniqueId = 'ott_' . $assignedPlatform . '_tmdb_' . $tmdbId;
+
+                $item = [
+                    'id'                    => $uniqueId,
+                    'tmdb_id'               => is_numeric($tmdbId) ? (int) $tmdbId : null,
+                    'netflix_id'            => null,
+                    'unique_id'             => $uniqueId,
+                    'title'                 => $title,
+                    'name'                  => $title,
+                    'original_title'        => $origTitle,
+                    'type'                  => $mediaType,
+                    'media_type'            => $mediaType,
+                    'poster'                => $poster,
+                    'poster_url'            => $poster,
+                    'backdrop_url'          => $backdrop,
+                    'watch_url'             => $offerLinks['web_url'],
+                    'url'                   => $offerLinks['web_url'],
+                    'title_url'             => $offerLinks['web_url'],
+                    'web_url'               => $offerLinks['web_url'],
+                    'app_url'               => $offerLinks['app_url'],
+                    'year'                  => $year,
+                    'release_year'          => $year,
+                    'genre'                 => $mediaType === 'series' ? 'Serie Original' : 'Película',
+                    'platform'              => $assignedPlatform,
+                    'provider'              => $assignedPlatform,
+                    'overview'              => $overview,
+                    'synopsis'              => $overview,
+                    'description'           => $overview,
+                    'status'                => 'remote_catalog',
+                    'source'                => 'tmdb',
+                    'available'             => false,
+                    'is_ott'                => true,
+                    'is_downloaded'         => false,
+                    'is_already_downloaded' => false,
+                    'is_available_locally'  => false,
+                    'localFilePath'         => null,
+                ];
+
+                try {
+                    self::crossReferenceAvailability($item);
+                } catch (\Throwable $e) {
+                    Log::warning('OttSyncService::searchViaTmdb crossReference error: ' . $e->getMessage());
+                }
+
+                $results[] = $item;
+            }
+
+            return $results;
+        } catch (\Throwable $e) {
+            Log::error('OttSyncService::searchViaTmdb exception: ' . $e->getMessage(), [
+                'query' => $cleanQ,
+            ]);
+            return [];
+        }
+    }
+
+    /**
+     * Busca títulos globalmente ("Todas las Plataformas OTT") o por plataforma específica
+     * usando el endpoint público GraphQL de JustWatch, normalizando los resultados
+     * al formato exacto esperado por OttRemoteCatalogExplorer.jsx.
      */
     public function searchViaJustWatch($query, ?array $platforms = null): array
     {
@@ -712,154 +1018,69 @@ class OttSyncService
         }
 
         $targetPlatforms = [];
-        if (!empty($platforms)) {
-            $rawPlatforms = $platforms;
+        $isAllPlatforms = empty($platforms);
+        if (!$isAllPlatforms) {
+            foreach ($platforms as $platform) {
+                $raw = strtolower(trim((string) $platform));
+                if ($raw === '' || $raw === 'all') {
+                    $isAllPlatforms = true;
+                    $targetPlatforms = [];
+                    break;
+                }
+                $norm = self::normalizePlatformKey($raw) ?: $raw;
+                if ($norm !== '' && !in_array($norm, $targetPlatforms, true)) {
+                    $targetPlatforms[] = $norm;
+                }
+            }
+        }
+
+        $entriesToNormalize = [];
+
+        if ($isAllPlatforms || empty($targetPlatforms)) {
+            // "Todas las Plataformas OTT": 1 consulta rápida cubriendo todos los proveedores OTT principales
+            $allOttPackages = ['nfx', 'nfk', 'dnp', 'mxx', 'hbm', 'prv', 'amp', 'atp', 'pmp', 'ppp', 'ppa', 'pmt'];
+            $edges = $this->queryJustWatchGraphQl($cleanQ, 'HN', $allOttPackages, 30);
+
+            if (empty($edges)) {
+                $edges = $this->queryJustWatchGraphQl($cleanQ, 'US', $allOttPackages, 30);
+            }
+
+            // Si el filtro por paquetes OTT principales no encontró coincidencias, buscar sin restricción de paquetes
+            if (empty($edges)) {
+                $edges = $this->queryJustWatchGraphQl($cleanQ, 'HN', null, 25);
+            }
+            if (empty($edges)) {
+                $edges = $this->queryJustWatchGraphQl($cleanQ, 'US', null, 25);
+            }
+
+            foreach ($edges as $edge) {
+                $entriesToNormalize[] = [
+                    'edge'              => $edge,
+                    'preferredPlatform' => null,
+                ];
+            }
         } else {
-            $connected = self::getActiveConnectedPlatforms();
-            $rawPlatforms = !empty($connected) ? $connected : ['netflix', 'amazon_prime', 'disney_plus'];
-        }
-        foreach ($rawPlatforms as $platform) {
-            $norm = self::normalizePlatformKey((string) $platform) ?: strtolower(trim((string) $platform));
-            if ($norm !== '' && !in_array($norm, $targetPlatforms, true)) {
-                $targetPlatforms[] = $norm;
-            }
-        }
-        if (empty($targetPlatforms)) {
-            $targetPlatforms = ['netflix', 'amazon_prime', 'disney_plus'];
-        }
+            // Plataforma específica seleccionada (Netflix, Disney+, Max, Prime Video, Apple TV+, Paramount+)
+            foreach ($targetPlatforms as $normPlatform) {
+                $packageKeys = self::resolvePlatformPackageKeys($normPlatform);
+                $primaryCountry = self::resolveCountryForPlatform($normPlatform);
 
-        $results = [];
-        $seen = [];
-        $justWatchPlatforms = $targetPlatforms;
-
-        $gql = 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 20) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }';
-
-        $fetchJustWatchEdges = function (array $platformCountryMap) use ($cleanQ, $gql): array {
-            $edgesByPlatform = [];
-
-            if (count($platformCountryMap) === 1) {
-                foreach ($platformCountryMap as $normPlatform => $targetCountry) {
-                    $payload = json_encode([
-                        'query'     => $gql,
-                        'variables' => [
-                            'country'      => $targetCountry,
-                            'searchFilter' => [
-                                'searchQuery' => $cleanQ,
-                                'packages'    => [self::resolvePlatformPackageKey($normPlatform)],
-                            ],
-                        ],
-                    ]);
-
-                    $ch = curl_init();
-                    curl_setopt_array($ch, [
-                        CURLOPT_URL            => 'https://apis.justwatch.com/graphql',
-                        CURLOPT_POST           => true,
-                        CURLOPT_POSTFIELDS     => $payload,
-                        CURLOPT_RETURNTRANSFER => true,
-                        CURLOPT_HTTPHEADER     => [
-                            'Content-Type: application/json',
-                            'Accept: application/json',
-                        ],
-                        CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                        CURLOPT_TIMEOUT        => 10,
-                    ]);
-
-                    $response = curl_exec($ch);
-                    $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                    curl_close($ch);
-
-                    if ($httpCode === 200 && is_string($response) && $response !== '') {
-                        $data = json_decode($response, true) ?? [];
-                        $edges = $data['data']['popularTitles']['edges'] ?? [];
-                        $edgesByPlatform[$normPlatform] = is_array($edges) ? $edges : [];
-                    } else {
-                        $edgesByPlatform[$normPlatform] = [];
-                    }
+                $edges = $this->queryJustWatchGraphQl($cleanQ, $primaryCountry, $packageKeys, 25);
+                if (empty($edges) && $primaryCountry !== 'US') {
+                    $edges = $this->queryJustWatchGraphQl($cleanQ, 'US', $packageKeys, 25);
                 }
 
-                return $edgesByPlatform;
-            }
-
-            $mh = curl_multi_init();
-            $handles = [];
-
-            foreach ($platformCountryMap as $normPlatform => $targetCountry) {
-                $payload = json_encode([
-                    'query'     => $gql,
-                    'variables' => [
-                        'country'      => $targetCountry,
-                        'searchFilter' => [
-                            'searchQuery' => $cleanQ,
-                            'packages'    => [self::resolvePlatformPackageKey($normPlatform)],
-                        ],
-                    ],
-                ]);
-
-                $ch = curl_init();
-                curl_setopt_array($ch, [
-                    CURLOPT_URL            => 'https://apis.justwatch.com/graphql',
-                    CURLOPT_POST           => true,
-                    CURLOPT_POSTFIELDS     => $payload,
-                    CURLOPT_RETURNTRANSFER => true,
-                    CURLOPT_HTTPHEADER     => [
-                        'Content-Type: application/json',
-                        'Accept: application/json',
-                    ],
-                    CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                    CURLOPT_TIMEOUT        => 10,
-                ]);
-
-                curl_multi_add_handle($mh, $ch);
-                $handles[$normPlatform] = $ch;
-            }
-
-            $active = null;
-            do {
-                $status = curl_multi_exec($mh, $active);
-                if ($active) {
-                    curl_multi_select($mh, 0.5);
-                }
-            } while ($active && $status === CURLM_OK);
-
-            foreach ($handles as $normPlatform => $ch) {
-                $response = curl_multi_getcontent($ch);
-                $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-                curl_multi_remove_handle($mh, $ch);
-                curl_close($ch);
-
-                if ($httpCode === 200 && is_string($response) && $response !== '') {
-                    $data = json_decode($response, true) ?? [];
-                    $edges = $data['data']['popularTitles']['edges'] ?? [];
-                    $edgesByPlatform[$normPlatform] = is_array($edges) ? $edges : [];
-                } else {
-                    $edgesByPlatform[$normPlatform] = [];
+                foreach ($edges as $edge) {
+                    $entriesToNormalize[] = [
+                        'edge'              => $edge,
+                        'preferredPlatform' => $normPlatform,
+                    ];
                 }
             }
-
-            curl_multi_close($mh);
-            return $edgesByPlatform;
-        };
-
-        $initialMap = [];
-        foreach ($justWatchPlatforms as $normPlatform) {
-            $initialMap[$normPlatform] = self::resolveCountryForPlatform($normPlatform);
         }
 
-        $edgesByPlatform = $fetchJustWatchEdges($initialMap);
-
-        $fallbackMap = [];
-        foreach ($initialMap as $normPlatform => $targetCountry) {
-            if (empty($edgesByPlatform[$normPlatform]) && $targetCountry !== 'US') {
-                $fallbackMap[$normPlatform] = 'US';
-            }
-        }
-        if (!empty($fallbackMap)) {
-            $fallbackEdges = $fetchJustWatchEdges($fallbackMap);
-            foreach ($fallbackEdges as $normPlatform => $edges) {
-                if (!empty($edges)) {
-                    $edgesByPlatform[$normPlatform] = $edges;
-                }
-            }
+        if (empty($entriesToNormalize)) {
+            return [];
         }
 
         $cleanQNorm = self::removeDiacritics($cleanQ);
@@ -870,132 +1091,140 @@ class OttSyncService
             $sigTokens = $allTokens;
         }
 
-        // Normalizar resultados al formato que espera OttRemoteCatalogExplorer.jsx
-        foreach ($justWatchPlatforms as $normPlatform) {
-            $edges = $edgesByPlatform[$normPlatform] ?? [];
-            if (!is_array($edges)) {
+        $matchedItems = [];
+        $fallbackItems = [];
+        $seen = [];
+
+        foreach ($entriesToNormalize as $bundle) {
+            $edge = $bundle['edge'];
+            $preferredPlatform = $bundle['preferredPlatform'];
+            $node = is_array($edge) ? ($edge['node'] ?? null) : null;
+            if (!is_array($node)) {
                 continue;
             }
 
-            foreach ($edges as $edge) {
-                $node = $edge['node'] ?? null;
-                if (!is_array($node)) {
-                    continue;
-                }
+            $content = is_array($node['content'] ?? null) ? $node['content'] : [];
+            $title = trim((string) ($content['title'] ?? ''));
+            if ($title === '') {
+                continue;
+            }
 
-                $content = is_array($node['content'] ?? null) ? $node['content'] : [];
-                $title = trim((string) ($content['title'] ?? ''));
-                if ($title === '') {
-                    continue;
-                }
+            $origTitle = trim((string) ($content['originalTitle'] ?? $title));
+            $detectedPlatform = self::detectPlatformFromJustWatchNode($node, $preferredPlatform);
+            $normForOffers = self::normalizePlatformKey($detectedPlatform) ?: $detectedPlatform;
 
-                $origTitle = trim((string) ($content['originalTitle'] ?? $title));
+            $offerLinks = self::extractOfferUrlsFromNode($node, $normForOffers, $title, false);
+            $netflixId = $detectedPlatform === 'netflix' ? ($offerLinks['netflix_id'] ?? null) : null;
+            $objectId = (string) ($node['objectId'] ?? $node['id'] ?? substr(md5($title), 0, 10));
 
-                if (!empty($sigTokens)) {
-                    $tNorm = self::removeDiacritics($title);
-                    $origNorm = self::removeDiacritics($origTitle);
-                    $matchesQuery = str_contains($tNorm, $cleanQNorm) || str_contains($origNorm, $cleanQNorm);
-                    if (!$matchesQuery) {
-                        $matchedCount = 0;
-                        foreach ($sigTokens as $token) {
-                            if (str_contains($tNorm, $token) || str_contains($origNorm, $token)) {
-                                $matchedCount++;
-                            }
+            $titleKey = mb_strtolower($title) . '_' . ($content['originalReleaseYear'] ?? '') . '_' . $detectedPlatform;
+            $idKey = $netflixId ? 'nfx_' . $netflixId : 'jw_' . $objectId . '_' . $detectedPlatform;
+            if (isset($seen[$idKey]) || isset($seen[$titleKey])) {
+                continue;
+            }
+            $seen[$idKey] = true;
+            $seen[$titleKey] = true;
+
+            $objType = strtolower((string) ($node['objectType'] ?? 'movie'));
+            $mediaType = (str_contains($objType, 'show') || str_contains($objType, 'series') || $objType === 'tv')
+                ? 'series'
+                : 'movie';
+
+            $year = isset($content['originalReleaseYear']) ? (int) $content['originalReleaseYear'] : null;
+            $desc = trim((string) ($content['shortDescription'] ?? ''));
+            $poster = self::formatJustWatchPosterUrl($content['posterUrl'] ?? '');
+
+            $watchUrl = $netflixId
+                ? "https://www.netflix.com/watch/{$netflixId}"
+                : $offerLinks['web_url'];
+            $titleUrl = $netflixId
+                ? "https://www.netflix.com/title/{$netflixId}"
+                : $offerLinks['web_url'];
+            $appUrl = $netflixId
+                ? "netflix://title/{$netflixId}"
+                : $offerLinks['app_url'];
+            $uniqueId = 'ott_' . $detectedPlatform . '_' . ($netflixId ?: $objectId);
+
+            $item = [
+                'id'                    => $netflixId ?: $uniqueId,
+                'netflix_id'            => $netflixId,
+                'unique_id'             => $uniqueId,
+                'title'                 => $title,
+                'name'                  => $title,
+                'original_title'        => $origTitle,
+                'type'                  => $mediaType,
+                'media_type'            => $mediaType,
+                'poster'                => $poster,
+                'poster_url'            => $poster,
+                'backdrop_url'          => $poster,
+                'watch_url'             => $watchUrl,
+                'url'                   => $titleUrl,
+                'title_url'             => $titleUrl,
+                'web_url'               => $watchUrl,
+                'app_url'               => $appUrl,
+                'year'                  => $year,
+                'release_year'          => $year,
+                'genre'                 => $mediaType === 'series' ? 'Serie Original' : 'Largometraje',
+                'platform'              => $detectedPlatform,
+                'provider'              => $detectedPlatform,
+                'overview'              => $desc,
+                'synopsis'              => $desc,
+                'description'           => $desc,
+                'status'                => 'remote_catalog',
+                'source'                => 'justwatch',
+                'available'             => false,
+                'is_ott'                => true,
+                'is_downloaded'         => false,
+                'is_already_downloaded' => false,
+                'is_available_locally'  => false,
+                'localFilePath'         => null,
+            ];
+
+            $matchesQuery = true;
+            if (!empty($sigTokens)) {
+                $tNorm = self::removeDiacritics($title);
+                $origNorm = self::removeDiacritics($origTitle);
+                $matchesQuery = str_contains($tNorm, $cleanQNorm) || str_contains($origNorm, $cleanQNorm);
+                if (!$matchesQuery) {
+                    $matchedCount = 0;
+                    foreach ($sigTokens as $token) {
+                        if (str_contains($tNorm, $token) || str_contains($origNorm, $token)) {
+                            $matchedCount++;
                         }
-                        $required = count($sigTokens) <= 2 ? count($sigTokens) : max(2, count($sigTokens) - 1);
-                        $matchesQuery = ($matchedCount >= $required);
                     }
-                    if (!$matchesQuery) {
-                        continue;
-                    }
+                    $required = count($sigTokens) <= 2 ? count($sigTokens) : max(2, count($sigTokens) - 1);
+                    $matchesQuery = ($matchedCount >= $required);
                 }
+            }
 
-                $offerLinks = self::extractOfferUrlsFromNode($node, $normPlatform, $title, false);
-                $netflixId = $normPlatform === 'netflix' ? ($offerLinks['netflix_id'] ?? null) : null;
-                $objectId = (string) ($node['objectId'] ?? $node['id'] ?? substr(md5($title), 0, 10));
-
-                $titleKey = mb_strtolower($title) . '_' . ($content['originalReleaseYear'] ?? '');
-                $idKey = $netflixId ? 'nfx_' . $netflixId : null;
-                if (($idKey && isset($seen[$idKey])) || isset($seen[$titleKey])) {
-                    continue;
-                }
-                if ($idKey) {
-                    $seen[$idKey] = true;
-                }
-                $seen[$titleKey] = true;
-
-                $objType = strtolower((string) ($node['objectType'] ?? 'movie'));
-                $mediaType = (str_contains($objType, 'show') || str_contains($objType, 'series') || $objType === 'tv')
-                    ? 'series'
-                    : 'movie';
-
-                $year = isset($content['originalReleaseYear']) ? (int) $content['originalReleaseYear'] : null;
-                $desc = trim((string) ($content['shortDescription'] ?? ''));
-
-                $posterPath = (string) ($content['posterUrl'] ?? '');
-                $poster = $posterPath !== ''
-                    ? 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $posterPath)
-                    : '';
-
-                $watchUrl = $netflixId
-                    ? "https://www.netflix.com/watch/{$netflixId}"
-                    : $offerLinks['web_url'];
-                $titleUrl = $netflixId
-                    ? "https://www.netflix.com/title/{$netflixId}"
-                    : $offerLinks['web_url'];
-                $appUrl = $netflixId
-                    ? "netflix://title/{$netflixId}"
-                    : $offerLinks['app_url'];
-                $uniqueId = 'ott_' . $normPlatform . '_' . ($netflixId ?: $objectId);
-
-                $item = [
-                    'id'                    => $netflixId ?: $uniqueId,
-                    'netflix_id'            => $netflixId,
-                    'unique_id'             => $uniqueId,
-                    'title'                 => $title,
-                    'name'                  => $title,
-                    'original_title'        => $origTitle,
-                    'type'                  => $mediaType,
-                    'media_type'            => $mediaType,
-                    'poster'                => $poster,
-                    'poster_url'            => $poster,
-                    'backdrop_url'          => $poster,
-                    'watch_url'             => $watchUrl,
-                    'url'                   => $titleUrl,
-                    'title_url'             => $titleUrl,
-                    'web_url'               => $watchUrl,
-                    'app_url'               => $appUrl,
-                    'year'                  => $year,
-                    'release_year'          => $year,
-                    'platform'              => $normPlatform,
-                    'provider'              => $normPlatform,
-                    'overview'              => $desc,
-                    'synopsis'              => $desc,
-                    'description'           => $desc,
-                    'status'                => 'remote_catalog',
-                    'source'                => 'justwatch',
-                    'available'             => false,
-                    'is_ott'                => true,
-                    'is_downloaded'         => false,
-                    'is_already_downloaded' => false,
-                    'is_available_locally'  => false,
-                    'localFilePath'         => null,
-                ];
-
-                self::crossReferenceAvailability($item);
-                $results[] = $item;
+            if ($matchesQuery) {
+                $matchedItems[] = $item;
+            } else {
+                $fallbackItems[] = $item;
             }
         }
 
-        return $results;
+        // Priorizar coincidencias directas; si el filtro estricto descartara todo, conservar resultados de JustWatch
+        $finalResults = !empty($matchedItems) ? $matchedItems : $fallbackItems;
+
+        foreach ($finalResults as &$item) {
+            try {
+                self::crossReferenceAvailability($item);
+            } catch (\Throwable $e) {
+                Log::warning('OttSyncService::searchViaJustWatch crossReference error: ' . $e->getMessage());
+            }
+        }
+        unset($item);
+
+        return $finalResults;
     }
 
     /**
-     * Búsqueda Robusta: delega en search() (JustWatch primero con fallback interno).
+     * Búsqueda Robusta de Netflix: delega en search() con plataforma 'netflix'.
      */
     public function searchNetflixInternal($query, $cookies = ''): array
     {
-        return $this->search($query);
+        return $this->search($query, 'netflix');
     }
 
     /**
@@ -2156,67 +2385,91 @@ class OttSyncService
             return [];
         }
 
-        $canonical = self::toDbProviderKey($provider);
-        $norm = self::normalizePlatformKey($provider);
+        try {
+            if (!Schema::hasTable('titles')) {
+                return [];
+            }
 
-        // Buscar estrictamente en títulos ya catalogados del proveedor específico (NUNCA provider = 'local')
-        $titles = DB::table('titles')
-            ->where(function ($q) use ($canonical, $provider, $norm) {
-                $q->where('provider', $canonical)
-                  ->orWhere('provider', $provider);
-                if ($norm) $q->orWhere('provider', $norm);
-            })
-            ->where(function ($q) use ($cleanQ) {
-                $q->where('name', 'like', "%{$cleanQ}%")
-                  ->orWhere('sort_title', 'like', "%{$cleanQ}%")
-                  ->orWhere('slug', 'like', "%" . Str::slug($cleanQ) . "%");
-            })
-            ->orderByRaw("CASE 
-                WHEN name LIKE ? THEN 1 
-                WHEN name LIKE ? THEN 2 
-                ELSE 3 
-            END ASC, id DESC", ["{$cleanQ}%", "%{$cleanQ}%"])
-            ->limit(30)
-            ->get();
+            $isAll = ($provider === '' || strtolower($provider) === 'all');
+            $canonical = $isAll ? null : self::toDbProviderKey($provider);
+            $norm = $isAll ? null : self::normalizePlatformKey($provider);
 
-        if ($titles->isNotEmpty()) {
-            return $titles->map(function ($t) use ($provider) {
-                $slugTitle = Str::slug($t->name);
-                $posterUrl = $t->poster_url ?: "/storage/media/{$provider}/{$slugTitle}.jpg";
-                $type = ucfirst($t->type ?? 'Película');
-                $streamPath = $t->stream_path ?: "/storage/media/{$provider}/{$slugTitle}.mp4";
-                $platformName = strtoupper($provider === 'hbo_max' ? 'Max (HBO)' : ($provider === 'disney' || $provider === 'disney_plus' ? 'Disney+' : $provider));
+            $qb = DB::table('titles');
 
-                $res = [
-                    'id'                => (string) $t->id,
-                    'unique_id'         => 'db_' . $t->id,
-                    'title'             => $t->name,
-                    'original_title'    => $t->sort_title ?: $t->name,
-                    'type'              => $type,
-                    'media_type'        => self::normalizeMediaType($type, $t->name),
-                    'year'              => (int) ($t->release_year ?? date('Y')),
-                    'poster'            => $posterUrl,
-                    'poster_url'        => $posterUrl,
-                    'poster_path'       => $posterUrl,
-                    'platform'          => $platformName,
-                    'provider'          => $provider,
-                    'quality'           => '4K HDR',
-                    'quality_available' => '4K HDR',
-                    'overview'          => $t->description ?? '',
-                    'synopsis'          => $t->description ?? '',
-                    'localFilePath'     => $streamPath,
-                    'filePath'          => $streamPath,
-                    'local_file_path'   => $streamPath,
-                    'file_path'         => $streamPath,
-                    'status'            => 'Available',
-                    'available'         => true,
-                    'is_already_downloaded' => true,
-                    'is_downloading'    => false,
-                    'is_in_queue'       => false,
-                ];
-                self::crossReferenceAvailability($res);
-                return $res;
-            })->all();
+            if (!$isAll) {
+                $qb->where(function ($q) use ($canonical, $provider, $norm) {
+                    $q->where('provider', $canonical)
+                      ->orWhere('provider', $provider);
+                    if ($norm) {
+                        $q->orWhere('provider', $norm);
+                    }
+                });
+            }
+
+            $titles = $qb->where(function ($q) use ($cleanQ) {
+                    $q->where('name', 'like', "%{$cleanQ}%")
+                      ->orWhere('sort_title', 'like', "%{$cleanQ}%")
+                      ->orWhere('slug', 'like', "%" . Str::slug($cleanQ) . "%");
+                })
+                ->orderByRaw("CASE 
+                    WHEN name LIKE ? THEN 1 
+                    WHEN name LIKE ? THEN 2 
+                    ELSE 3 
+                END ASC, id DESC", ["{$cleanQ}%", "%{$cleanQ}%"])
+                ->limit(30)
+                ->get();
+
+            if ($titles->isNotEmpty()) {
+                return $titles->map(function ($t) use ($provider, $isAll) {
+                    $itemProvider = $isAll ? ($t->provider ?: 'netflix') : $provider;
+                    $itemProvider = self::toDbProviderKey(self::normalizePlatformKey((string) $itemProvider) ?: (string) $itemProvider);
+                    $slugTitle = Str::slug($t->name);
+                    $posterUrl = $t->poster_url ?: "/storage/media/{$itemProvider}/{$slugTitle}.jpg";
+                    $mediaType = self::normalizeMediaType($t->type ?? null, $t->name);
+                    $streamPath = $t->stream_path ?: "/storage/media/{$itemProvider}/{$slugTitle}.mp4";
+
+                    $res = [
+                        'id'                    => (string) $t->id,
+                        'unique_id'             => 'db_' . $t->id,
+                        'title'                 => $t->name,
+                        'name'                  => $t->name,
+                        'original_title'        => $t->sort_title ?: $t->name,
+                        'type'                  => $mediaType,
+                        'media_type'            => $mediaType,
+                        'year'                  => (int) ($t->release_year ?? date('Y')),
+                        'release_year'          => (int) ($t->release_year ?? date('Y')),
+                        'genre'                 => $t->genre ?? ($mediaType === 'series' ? 'Serie Original' : 'Largometraje'),
+                        'poster'                => $posterUrl,
+                        'poster_url'            => $posterUrl,
+                        'poster_path'           => $posterUrl,
+                        'platform'              => $itemProvider,
+                        'provider'              => $itemProvider,
+                        'quality'               => '4K HDR',
+                        'quality_available'     => '4K HDR',
+                        'overview'              => $t->description ?? '',
+                        'synopsis'              => $t->description ?? '',
+                        'description'           => $t->description ?? '',
+                        'localFilePath'         => $streamPath,
+                        'filePath'              => $streamPath,
+                        'local_file_path'       => $streamPath,
+                        'file_path'             => $streamPath,
+                        'status'                => 'Available',
+                        'source'                => 'local_catalog',
+                        'available'             => true,
+                        'is_already_downloaded' => true,
+                        'is_downloading'        => false,
+                        'is_in_queue'           => false,
+                    ];
+                    try {
+                        self::crossReferenceAvailability($res);
+                    } catch (\Throwable $e) {
+                        Log::warning('searchLocalConnectedCatalog crossReference error: ' . $e->getMessage());
+                    }
+                    return $res;
+                })->all();
+            }
+        } catch (\Throwable $e) {
+            Log::error('OttSyncService::searchLocalConnectedCatalog error: ' . $e->getMessage());
         }
 
         return [];
@@ -2316,128 +2569,113 @@ class OttSyncService
 
     public function resolveActiveSession(string $provider): ?array
     {
-        $acc = OttProviderAccount::where('provider', $provider)
-            ->where('status', 'connected')
-            ->first();
+        try {
+            if (!Schema::hasTable('ott_provider_accounts')) {
+                return null;
+            }
 
-        if (!$acc) {
-            $acc = OttProviderAccount::where('status', 'connected')->first();
-        }
+            $acc = OttProviderAccount::where('provider', $provider)
+                ->where('status', 'connected')
+                ->first();
 
-        if ($acc) {
-            $this->activeAccount = $acc;
-            $this->activeProvider = $acc->provider;
-            $creds = $acc->getDecryptedCredentials();
+            if (!$acc) {
+                $acc = OttProviderAccount::where('status', 'connected')->first();
+            }
 
-            return [
-                'account_id' => $acc->id,
-                'provider' => $acc->provider,
-                'account_name' => $acc->account_name,
-                'status' => $acc->status,
-                'quality_profile' => $acc->quality_profile ?: '4K HDR',
-                'auto_download' => (bool) $acc->auto_download,
-                'auth_method' => $creds['auth_method'] ?? 'credentials',
-                'token' => $creds['token'] ?? null,
-                'email' => $creds['email'] ?? $acc->account_name,
-                'session_metadata' => $acc->session_metadata ?: [],
-                'target_folder' => $acc->session_metadata['target_folder'] ?? "/storage/media/{$acc->provider}",
-            ];
+            if ($acc) {
+                $this->activeAccount = $acc;
+                $this->activeProvider = $acc->provider;
+                $creds = $acc->getDecryptedCredentials() ?: [];
+
+                return [
+                    'account_id' => $acc->id,
+                    'provider' => $acc->provider,
+                    'account_name' => $acc->account_name,
+                    'status' => $acc->status,
+                    'quality_profile' => $acc->quality_profile ?: '4K HDR',
+                    'auto_download' => (bool) $acc->auto_download,
+                    'auth_method' => $creds['auth_method'] ?? 'credentials',
+                    'token' => $creds['token'] ?? null,
+                    'email' => $creds['email'] ?? $acc->account_name,
+                    'session_metadata' => $acc->session_metadata ?: [],
+                    'target_folder' => $acc->session_metadata['target_folder'] ?? "/storage/media/{$acc->provider}",
+                ];
+            }
+        } catch (\Throwable $e) {
+            Log::warning('OttSyncService::resolveActiveSession error: ' . $e->getMessage());
         }
 
         return null;
     }
 
     /**
-     * Búsqueda Robusta: Usa JustWatch siempre (evita problemas de cookies)
+     * Búsqueda Unificada FlixGrab OTT:
+     * 1. JustWatch GraphQL API (global sin cookies, soporta "all" o plataforma específica).
+     * 2. TMDb API (respaldo automático si JustWatch no devuelve resultados y existe TMDB_API_KEY).
+     * 3. Catálogo local en BD (respaldo final sin perder resultados).
      */
-    public function search($query) {
-        // 1. MOTOR GLOBAL: JustWatch API (Siempre funciona, no requiere cookies)
-        try {
-            $url = "https://watchapi.netflix.com/search/title?query=" . urlencode($query);
-            $ch = curl_init();
-            curl_setopt_array($ch, [
-                CURLOPT_URL => $url,
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                CURLOPT_TIMEOUT => 10
-            ]);
-            $response = curl_exec($ch);
-            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
-
-            if ($httpCode === 200 && !empty($response)) {
-                $data = json_decode($response, true);
-                if (!empty($data['items'])) {
-                    return $this->normalizeResults($data['items']);
-                }
-            }
-        } catch (\Exception $e) {
-            // Si falla, intentamos fallback interno
+    public function search($query, ?string $platform = null, ?string $filterType = null): array
+    {
+        $cleanQuery = trim((string) $query);
+        if ($cleanQuery === '') {
+            return [];
         }
 
-        // 2. FALLBACK INTERNO (Solo si JustWatch falla)
-        try {
-            $searchUrl = "https://www.netflix.com/search?q=" . urlencode($query);
-            $ch = curl_init();
+        $normalizedProvider = self::normalizePlatformKey($platform);
+        $platforms = ($normalizedProvider !== null && strtolower(trim((string) $platform)) !== 'all')
+            ? [$normalizedProvider]
+            : null;
 
-            // Ruta flexible de cookies
-            $cookieFile = '/home/server01/MediaImporter/configs/Cookies/netflix.json';
-            if (!file_exists($cookieFile)) {
-                $cookieFile = '/home/server01/fixed_cookies.txt'; 
+        $reqType = null;
+        if ($filterType !== null && trim($filterType) !== '') {
+            $ft = strtolower(trim($filterType));
+            if (in_array($ft, ['movie', 'movies', 'pelicula', 'película', 'film'], true)) {
+                $reqType = 'movie';
+            } elseif (in_array($ft, ['tv', 'series', 'serie', 'show', 'shows'], true)) {
+                $reqType = 'series';
             }
-
-            curl_setopt_array($ch, [
-                CURLOPT_URL => $searchUrl,
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                CURLOPT_COOKIEFILE => $cookieFile,
-                CURLOPT_TIMEOUT => 10
-            ]);
-            $html = curl_exec($ch);
-            curl_close($ch);
-
-            if ($html) {
-                // Regex segura para extraer IDs
-                $pattern = '/"id"\s*:\s*(\d+)/';
-
-                if (preg_match_all($pattern, $html, $matches)) {
-                    $ids = array_unique($matches[1]);
-
-                    return array_map(function($id) {
-                        return [
-                            'id' => $id,
-                            'title' => "Netflix ID: {$id}",
-                            'type' => 'movie',
-                            'poster' => '',
-                            'watch_url' => "https://www.netflix.com/watch/{$id}"
-                        ];
-                    }, $ids);
-                }
-            }
-        } catch (\Exception $e) {
-            // Ignorar errores
         }
 
-        return [];
-    }
-
-    /**
-     * Normaliza resultados de JustWatch
-     */
-    private function normalizeResults($items) {
         $results = [];
-        foreach ($items as $item) {
-            if (isset($item['id']) && isset($item['title'])) {
-                $results[] = [
-                    'id' => $item['id'],
-                    'title' => $item['title'],
-                    'type' => $item['content_type'] ?? 'movie',
-                    'poster' => $item['poster_url'] ?? '',
-                    'watch_url' => "https://www.netflix.com/watch/{$item['id']}",
-                    'year' => $item['release_year'] ?? null
-                ];
+
+        // 1. MOTOR PRINCIPAL: JustWatch GraphQL API (global o por plataforma)
+        try {
+            $results = $this->searchViaJustWatch($cleanQuery, $platforms);
+        } catch (\Throwable $e) {
+            Log::error('OttSyncService::search JustWatch failed: ' . $e->getMessage(), [
+                'query'    => $cleanQuery,
+                'platform' => $platform,
+            ]);
+            $results = [];
+        }
+
+        // 2. RESPALDO: TMDb API si JustWatch devolvió vacío
+        if (empty($results)) {
+            try {
+                $results = $this->searchViaTmdb($cleanQuery, $normalizedProvider, $reqType);
+            } catch (\Throwable $e) {
+                Log::error('OttSyncService::search TMDb fallback failed: ' . $e->getMessage(), [
+                    'query'    => $cleanQuery,
+                    'platform' => $platform,
+                ]);
+                $results = [];
             }
         }
+
+        // 3. RESPALDO FINAL: Catálogo local en BD
+        if (empty($results)) {
+            $results = self::searchLocalConnectedCatalog($cleanQuery, $normalizedProvider ?: 'all');
+        }
+
+        // 4. Filtro opcional por tipo (movie / series) si fue solicitado explícitamente
+        if ($reqType !== null && !empty($results)) {
+            $results = array_values(array_filter($results, static function ($item) use ($reqType) {
+                $rawType = strtolower((string) ($item['media_type'] ?? $item['type'] ?? 'movie'));
+                $normType = in_array($rawType, ['tv', 'series', 'serie', 'show', 'shows'], true) ? 'series' : 'movie';
+                return $normType === $reqType;
+            }));
+        }
+
         return $results;
     }
 
@@ -3185,23 +3423,34 @@ class OttSyncService
         $isInQueue = false;
         $titleId = null;
 
-        $mediaItem = MediaItem::where(function ($q) use ($title, $originalTitle, $extId) {
-            if (!empty($extId)) {
-                $q->where('external_id', $extId);
-            }
-            if (!empty($title)) {
-                $q->orWhere('title', 'LIKE', $title);
-            }
-            if (!empty($originalTitle)) {
-                $q->orWhere('original_title', 'LIKE', $originalTitle);
-            }
-        })->first();
-
         $checkDiskFile = function (?string $path): bool {
             if (empty($path)) return false;
-            $res = \App\Jobs\ProcessMediaIngestJob::resolveDiskPath($path);
-            return $res && file_exists($res) && !is_dir($res) && @filesize($res) > 102400;
+            try {
+                $res = \App\Jobs\ProcessMediaIngestJob::resolveDiskPath($path);
+                return $res && file_exists($res) && !is_dir($res) && @filesize($res) > 102400;
+            } catch (\Throwable $e) {
+                return false;
+            }
         };
+
+        $mediaItem = null;
+        try {
+            if (Schema::hasTable('media_items')) {
+                $mediaItem = MediaItem::where(function ($q) use ($title, $originalTitle, $extId) {
+                    if (!empty($extId)) {
+                        $q->where('external_id', $extId);
+                    }
+                    if (!empty($title)) {
+                        $q->orWhere('title', 'LIKE', $title);
+                    }
+                    if (!empty($originalTitle)) {
+                        $q->orWhere('original_title', 'LIKE', $originalTitle);
+                    }
+                })->first();
+            }
+        } catch (\Throwable $e) {
+            Log::warning('crossReferenceAvailability MediaItem lookup failed: ' . $e->getMessage());
+        }
 
         if ($mediaItem) {
             $isDownloaded = $checkDiskFile($mediaItem->file_path);
@@ -3209,83 +3458,102 @@ class OttSyncService
         }
 
         if (!$isDownloaded && !empty($title)) {
-            $catalogTitle = Title::where('name', 'LIKE', $title)
-                ->orWhere('name', 'LIKE', "%{$title}%")
-                ->orWhere('slug', 'LIKE', Str::slug($title))
-                ->first();
+            try {
+                if (Schema::hasTable('titles')) {
+                    $catalogTitle = Title::where('name', 'LIKE', $title)
+                        ->orWhere('name', 'LIKE', "%{$title}%")
+                        ->orWhere('slug', 'LIKE', Str::slug($title))
+                        ->first();
 
-            if (!$catalogTitle && !empty($originalTitle) && $originalTitle !== $title) {
-                $catalogTitle = Title::where('name', 'LIKE', $originalTitle)
-                    ->orWhere('name', 'LIKE', "%{$originalTitle}%")
-                    ->orWhere('slug', 'LIKE', Str::slug($originalTitle))
-                    ->first();
-            }
-
-            if (!$catalogTitle && preg_match('/^(.*?)\s*\((.*?)\)$/u', $title, $pm)) {
-                $p1 = trim($pm[1]);
-                $p2 = trim($pm[2]);
-                $catalogTitle = Title::where('name', 'LIKE', "%{$p1}%")
-                    ->orWhere('name', 'LIKE', "%{$p2}%")
-                    ->first();
-            }
-
-            if ($catalogTitle) {
-                $titleId = $catalogTitle->id;
-                if ($catalogTitle->type === 'series') {
-                    $ep = Episode::where('title_id', $catalogTitle->id)->whereNotNull('file_path')->first();
-                    if ($ep && $checkDiskFile($ep->file_path)) {
-                        $isDownloaded = true;
-                        $item['localFilePath'] = $ep->file_path;
-                        $item['filePath'] = $ep->file_path;
-                        $item['file_path'] = $ep->file_path;
+                    if (!$catalogTitle && !empty($originalTitle) && $originalTitle !== $title) {
+                        $catalogTitle = Title::where('name', 'LIKE', $originalTitle)
+                            ->orWhere('name', 'LIKE', "%{$originalTitle}%")
+                            ->orWhere('slug', 'LIKE', Str::slug($originalTitle))
+                            ->first();
                     }
-                }
-                if (!$isDownloaded) {
-                    $candidatePath = $catalogTitle->file_path ?: ($catalogTitle->source_path ?: $catalogTitle->stream_path);
-                    if (!empty($candidatePath) && !str_starts_with($candidatePath, '/api/')) {
-                        $isDownloaded = $checkDiskFile($candidatePath);
-                        if ($isDownloaded) {
-                            $item['localFilePath'] = $candidatePath;
-                            $item['filePath'] = $candidatePath;
-                            $item['file_path'] = $candidatePath;
+
+                    if (!$catalogTitle && preg_match('/^(.*?)\s*\((.*?)\)$/u', $title, $pm)) {
+                        $p1 = trim($pm[1]);
+                        $p2 = trim($pm[2]);
+                        $catalogTitle = Title::where('name', 'LIKE', "%{$p1}%")
+                            ->orWhere('name', 'LIKE', "%{$p2}%")
+                            ->first();
+                    }
+
+                    if ($catalogTitle) {
+                        $titleId = $catalogTitle->id;
+                        if ($catalogTitle->type === 'series' && Schema::hasTable('episodes')) {
+                            $ep = Episode::where('title_id', $catalogTitle->id)->whereNotNull('file_path')->first();
+                            if ($ep && $checkDiskFile($ep->file_path)) {
+                                $isDownloaded = true;
+                                $item['localFilePath'] = $ep->file_path;
+                                $item['filePath'] = $ep->file_path;
+                                $item['file_path'] = $ep->file_path;
+                            }
+                        }
+                        if (!$isDownloaded) {
+                            $candidatePath = $catalogTitle->file_path ?: ($catalogTitle->source_path ?: $catalogTitle->stream_path);
+                            if (!empty($candidatePath) && !str_starts_with($candidatePath, '/api/')) {
+                                $isDownloaded = $checkDiskFile($candidatePath);
+                                if ($isDownloaded) {
+                                    $item['localFilePath'] = $candidatePath;
+                                    $item['filePath'] = $candidatePath;
+                                    $item['file_path'] = $candidatePath;
+                                }
+                            }
                         }
                     }
                 }
+            } catch (\Throwable $e) {
+                Log::warning('crossReferenceAvailability Title lookup failed: ' . $e->getMessage());
             }
         }
 
         if (!empty($title)) {
-            $ingestTask = MediaIngestTask::where('title', 'LIKE', $title)->orderBy('id', 'desc')->first();
-            if ($ingestTask) {
-                if ($ingestTask->status === 'completed' || $ingestTask->progress >= 100) {
-                    $isDownloaded = $checkDiskFile($ingestTask->output_file);
-                    if (!$titleId) $titleId = $ingestTask->title_id;
-                    $item['localFilePath'] = $ingestTask->output_file;
-                    $item['filePath'] = $ingestTask->output_file;
-                    $item['file_path'] = $ingestTask->output_file;
-                } elseif (in_array($ingestTask->status, ['pending', 'downloading', 'processing'])) {
-                    $isInQueue = true;
-                    $item['localFilePath'] = $ingestTask->output_file;
-                    $item['filePath'] = $ingestTask->output_file;
-                    $item['file_path'] = $ingestTask->output_file;
+            try {
+                if (Schema::hasTable('media_ingest_tasks')) {
+                    $ingestTask = MediaIngestTask::where('title', 'LIKE', $title)->orderBy('id', 'desc')->first();
+                    if ($ingestTask) {
+                        if ($ingestTask->status === 'completed' || $ingestTask->progress >= 100) {
+                            $isDownloaded = $checkDiskFile($ingestTask->output_file);
+                            if (!$titleId) $titleId = $ingestTask->title_id;
+                            $item['localFilePath'] = $ingestTask->output_file;
+                            $item['filePath'] = $ingestTask->output_file;
+                            $item['file_path'] = $ingestTask->output_file;
+                        } elseif (in_array($ingestTask->status, ['pending', 'downloading', 'processing'])) {
+                            $isInQueue = true;
+                            $item['localFilePath'] = $ingestTask->output_file;
+                            $item['filePath'] = $ingestTask->output_file;
+                            $item['file_path'] = $ingestTask->output_file;
+                        }
+                    }
                 }
+            } catch (\Throwable $e) {
+                Log::warning('crossReferenceAvailability MediaIngestTask lookup failed: ' . $e->getMessage());
             }
         }
 
+        $ottTask = null;
         if (!$isDownloaded && !$isInQueue && !empty($title)) {
-            $ottTask = OttDownloadTask::where('title', 'LIKE', $title)->orderBy('id', 'desc')->first();
-            if ($ottTask) {
-                if ($ottTask->status === 'completed' || $ottTask->progress >= 100) {
-                    $isDownloaded = $checkDiskFile($ottTask->file_path);
-                    $item['localFilePath'] = $ottTask->file_path;
-                    $item['filePath'] = $ottTask->file_path;
-                    $item['file_path'] = $ottTask->file_path;
-                } elseif (in_array($ottTask->status, ['pending', 'downloading', 'processing'])) {
-                    $isInQueue = true;
-                    $item['localFilePath'] = $ottTask->file_path;
-                    $item['filePath'] = $ottTask->file_path;
-                    $item['file_path'] = $ottTask->file_path;
+            try {
+                if (Schema::hasTable('ott_download_tasks')) {
+                    $ottTask = OttDownloadTask::where('title', 'LIKE', $title)->orderBy('id', 'desc')->first();
+                    if ($ottTask) {
+                        if ($ottTask->status === 'completed' || $ottTask->progress >= 100) {
+                            $isDownloaded = $checkDiskFile($ottTask->file_path);
+                            $item['localFilePath'] = $ottTask->file_path;
+                            $item['filePath'] = $ottTask->file_path;
+                            $item['file_path'] = $ottTask->file_path;
+                        } elseif (in_array($ottTask->status, ['pending', 'downloading', 'processing'])) {
+                            $isInQueue = true;
+                            $item['localFilePath'] = $ottTask->file_path;
+                            $item['filePath'] = $ottTask->file_path;
+                            $item['file_path'] = $ottTask->file_path;
+                        }
+                    }
                 }
+            } catch (\Throwable $e) {
+                Log::warning('crossReferenceAvailability OttDownloadTask lookup failed: ' . $e->getMessage());
             }
         }
 

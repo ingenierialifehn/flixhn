@@ -851,11 +851,15 @@ export default function OttRemoteCatalogExplorer({
     [extractNetflixNumericId, resolveTargetProvider, showToast]
   );
 
+  const searchRequestIdRef = useRef(0);
+  const skipNextDebounceQueryRef = useRef(null);
+
   // Consulta al endpoint genérico de OTTSync (/api/v1/search)
   const handleSearch = useCallback(
     async (query = '', providerOverride = null) => {
       const cleanQuery = (query || '').trim();
       const activeProvider = providerOverride !== null ? providerOverride : selectedProvider;
+      const requestId = ++searchRequestIdRef.current;
       setSearchNotice(null);
 
       if (!cleanQuery) {
@@ -873,6 +877,9 @@ export default function OttRemoteCatalogExplorer({
         }
 
         const res = await api.get('/v1/search', { params });
+        if (requestId !== searchRequestIdRef.current) {
+          return;
+        }
 
         if (res?.data?.message) {
           setSearchNotice(res.data.message);
@@ -881,23 +888,37 @@ export default function OttRemoteCatalogExplorer({
         let rawItems = [];
         if (Array.isArray(res?.data)) {
           rawItems = res.data;
-        } else if (res?.data?.results && Array.isArray(res.data.results)) {
+        } else if (Array.isArray(res?.data?.results)) {
           rawItems = res.data.results;
+        } else if (Array.isArray(res?.data?.data)) {
+          rawItems = res.data.data;
+        } else if (Array.isArray(res?.data?.titles)) {
+          rawItems = res.data.titles;
         }
 
         const data = rawItems.map((entry) => {
-          const mediaType = entry.media_type || entry.type || 'movie';
+          const rawType = String(entry.media_type || entry.type || 'movie').toLowerCase().trim();
+          const mediaType = ['tv', 'show', 'shows', 'series', 'serie'].includes(rawType) ? 'series' : 'movie';
+          const title = entry.title || entry.name || 'Sin título';
           const poster = entry.poster_url || entry.poster || '';
           const provider = entry.provider || entry.platform || 'netflix';
           const watchUrl = entry.watch_url || entry.web_url || entry.url || '';
+          const overview = entry.overview || entry.synopsis || entry.description || '';
+          const year = entry.year ?? entry.release_year ?? null;
           return {
             ...entry,
-            type: entry.type || mediaType,
+            title,
+            name: entry.name || title,
+            type: mediaType,
             media_type: mediaType,
             poster: entry.poster || poster,
             poster_url: poster,
             provider,
             platform: entry.platform || provider,
+            overview,
+            description: entry.description || overview,
+            year,
+            release_year: entry.release_year ?? year,
             watch_url: watchUrl,
             web_url: entry.web_url || watchUrl,
           };
@@ -959,17 +980,26 @@ export default function OttRemoteCatalogExplorer({
           } catch {
             // Si /api/download.php no responde en entorno local, mostrar resultados normalmente
           }
-          setResults(enriched);
-        } else {
+          if (requestId === searchRequestIdRef.current) {
+            setResults(enriched);
+          }
+        } else if (requestId === searchRequestIdRef.current) {
           setResults([]);
         }
-        setSearchedOnce(true);
+        if (requestId === searchRequestIdRef.current) {
+          setSearchedOnce(true);
+        }
       } catch (error) {
+        if (requestId !== searchRequestIdRef.current) {
+          return;
+        }
         console.error('Error buscando:', error);
         setResults([]);
         setSearchedOnce(true);
       } finally {
-        setLoading(false);
+        if (requestId === searchRequestIdRef.current) {
+          setLoading(false);
+        }
       }
     },
     [selectedProvider, sanitizeTitleKey, startWorkerPolling]
@@ -978,6 +1008,10 @@ export default function OttRemoteCatalogExplorer({
   // Búsqueda en tiempo real con debounce
   useEffect(() => {
     const clean = (searchQuery || '').trim();
+    if (skipNextDebounceQueryRef.current !== null && skipNextDebounceQueryRef.current === clean) {
+      skipNextDebounceQueryRef.current = null;
+      return;
+    }
     const timer = setTimeout(() => {
       handleSearch(clean, selectedProvider);
     }, clean ? 350 : 0);
@@ -987,17 +1021,21 @@ export default function OttRemoteCatalogExplorer({
   // Manejador del submit de búsqueda (Enter o Clic en Lupa)
   const handleSearchSubmit = (e) => {
     if (e) e.preventDefault();
-    handleSearch(searchQuery, selectedProvider);
+    const clean = (searchQuery || '').trim();
+    skipNextDebounceQueryRef.current = clean;
+    handleSearch(clean, selectedProvider);
   };
 
   // Click en Chip de sugerencia
   const handleSelectChip = (chipTitle) => {
+    skipNextDebounceQueryRef.current = chipTitle.trim();
     setSearchQuery(chipTitle);
     handleSearch(chipTitle, selectedProvider);
   };
 
   // Limpiar búsqueda
   const handleClearSearch = () => {
+    skipNextDebounceQueryRef.current = '';
     setSearchQuery('');
     handleSearch('', selectedProvider);
   };
@@ -1157,7 +1195,11 @@ export default function OttRemoteCatalogExplorer({
   // Filtrado en memoria por tipo de medio
   const filteredResults = useMemo(() => {
     if (mediaTypeFilter === 'all') return results;
-    return results.filter((item) => (item.media_type || item.type) === mediaTypeFilter);
+    return results.filter((item) => {
+      const rawType = String(item.media_type || item.type || 'movie').toLowerCase().trim();
+      const normalized = ['tv', 'show', 'shows', 'series', 'serie'].includes(rawType) ? 'series' : 'movie';
+      return normalized === mediaTypeFilter;
+    });
   }, [results, mediaTypeFilter]);
 
   return (

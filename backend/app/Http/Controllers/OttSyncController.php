@@ -8,6 +8,7 @@ use App\Services\OttSyncService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 
@@ -175,6 +176,54 @@ class OttSyncController extends Controller
     }
 
     /**
+     * Registra la búsqueda en flix_search_history dentro de su propio try/catch independiente
+     * para que un fallo en el historial NUNCA bloquee ni vacíe los resultados de búsqueda.
+     */
+    protected function recordSearchHistorySafely(string $query, ?string $type = null): void
+    {
+        try {
+            if (!Schema::hasTable('flix_search_history')) {
+                return;
+            }
+
+            $cleanQuery = trim($query);
+            if ($cleanQuery === '') {
+                return;
+            }
+
+            $normType = match (strtolower(trim((string) $type))) {
+                'tv', 'series', 'serie', 'show', 'shows' => 'tv',
+                'movie', 'movies', 'pelicula', 'película', 'film' => 'movie',
+                default => 'multi',
+            };
+
+            $userId = $this->getActiveUserId();
+            $existing = DB::table('flix_search_history')
+                ->where('user_id', $userId)
+                ->where('search_type', $normType)
+                ->where('query', $cleanQuery)
+                ->first();
+
+            if ($existing) {
+                DB::table('flix_search_history')
+                    ->where('id', $existing->id)
+                    ->update(['last_modified' => now(), 'updated_at' => now()]);
+            } else {
+                DB::table('flix_search_history')->insert([
+                    'user_id'       => $userId,
+                    'search_type'   => $normType,
+                    'query'         => $cleanQuery,
+                    'last_modified' => now(),
+                    'created_at'    => now(),
+                    'updated_at'    => now(),
+                ]);
+            }
+        } catch (\Throwable $e) {
+            Log::warning('OttSyncController::recordSearchHistorySafely ignorado: ' . $e->getMessage());
+        }
+    }
+
+    /**
      * Endpoint específico para búsquedas dinámicas reales (metadatos y listado sin forzar /watch/)
      */
     public function search(Request $request, ?string $query = null)
@@ -192,18 +241,27 @@ class OttSyncController extends Controller
                     'query'        => '',
                     'viewData'     => ['query' => '', 'results' => [], 'totalResults' => 0],
                     'results'      => [],
+                    'data'         => [],
                     'totalResults' => 0,
                 ]);
             }
             return redirect()->route('admin.ott-sync.index');
         }
 
-        $platform = $request->input('platform') ?: $request->input('provider');
+        $rawPlatform = trim((string) ($request->input('platform') ?: $request->input('provider', '')));
+        $platform = ($rawPlatform !== '' && strtolower($rawPlatform) !== 'all') ? $rawPlatform : null;
+
+        $rawType = trim((string) ($request->input('type') ?: $request->input('media_type', '')));
+        $filterType = ($rawType !== '' && !in_array(strtolower($rawType), ['all', 'multi'], true)) ? $rawType : null;
+
         $sessionData = $this->resolveNetflixSession();
 
+        // Guardar historial en bloque independiente para que nunca bloquee la búsqueda
+        $this->recordSearchHistorySafely($query, $filterType);
+
         try {
-            // Buscar contenido REAL vía OttSyncService::search() (JustWatch global primero, Netflix interno como respaldo)
-            $results = app(OttSyncService::class)->search($query, $platform ? (string) $platform : null);
+            // Buscar contenido REAL vía OttSyncService::search() (JustWatch global + respaldo TMDb + catálogo local)
+            $results = app(OttSyncService::class)->search($query, $platform, $filterType);
 
             $viewData = [
                 'query'        => $query,
@@ -220,14 +278,19 @@ class OttSyncController extends Controller
                 if (Schema::hasTable('ott_contents')) {
                     $totalWatched = OttContent::whereNotNull('local_file_path')->count();
                 }
-            } catch (\Throwable $e) {}
+            } catch (\Throwable $e) {
+                Log::warning('OttSyncController::search ott_contents count failed: ' . $e->getMessage());
+            }
 
             if ($request->wantsJson() || $request->is('api/*')) {
                 return response()->json([
                     'success'      => true,
                     'query'        => $query,
+                    'platform'     => $platform ?: 'all',
+                    'type'         => $filterType ?: 'all',
                     'viewData'     => $viewData,
                     'results'      => $results,
+                    'data'         => $results,
                     'totalResults' => count($results),
                     'sessionId'    => $sessionData?->id,
                 ]);
@@ -245,8 +308,14 @@ class OttSyncController extends Controller
             ]);
 
         } catch (\Throwable $e) {
-            Log::error("Error en búsqueda OTT real: " . $e->getMessage());
-            
+            Log::error('Error en búsqueda OTT real: ' . $e->getMessage(), [
+                'query'    => $query,
+                'platform' => $platform,
+                'type'     => $filterType,
+                'file'     => $e->getFile(),
+                'line'     => $e->getLine(),
+            ]);
+
             $fallbackViewData = [
                 'query'        => $query,
                 'results'      => [],
@@ -255,9 +324,11 @@ class OttSyncController extends Controller
 
             if ($request->wantsJson() || $request->is('api/*')) {
                 return response()->json([
-                    'success'      => true,
+                    'success'      => false,
+                    'query'        => $query,
                     'viewData'     => $fallbackViewData,
                     'results'      => [],
+                    'data'         => [],
                     'totalResults' => 0,
                     'message'      => $e->getMessage(),
                 ]);
@@ -326,82 +397,26 @@ class OttSyncController extends Controller
     /**
      * Búsqueda directa en Netflix a través de JustWatch GraphQL API.
      */
-    public function searchNetflixInternal(Request $request)
+    public function searchNetflixInternal(Request $request, ?string $query = null)
     {
-        $query = trim($request->input('query', ''));
-        if ($query === '') {
+        $rawQuery = $query ?? $request->route('query');
+        if ($rawQuery === null || trim((string) $rawQuery) === '') {
+            $rawQuery = $request->input('q') ?: $request->input('query', '');
+        }
+        $cleanQuery = trim((string) $rawQuery);
+        if ($cleanQuery === '') {
             return response()->json([]);
         }
 
-        // 1. Llamada directa y simple a JustWatch (sin capas intermedias)
-        $ch = curl_init();
-        curl_setopt_array($ch, [
-            CURLOPT_URL => 'https://apis.justwatch.com/graphql',
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => json_encode([
-                'query' => 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 20) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }',
-                'variables' => [
-                    'country' => 'US',
-                    'searchFilter' => [
-                        'searchQuery' => $query,
-                        'packages' => ['nfx'],
-                    ],
-                ],
-            ]),
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Accept: application/json',
-                'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            ],
-            CURLOPT_TIMEOUT => 10
-        ]);
-
-        $response = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        // 2. Parseo estricto
-        $data = json_decode($response, true);
-        $results = [];
-
-        if ($httpCode === 200 && isset($data['data']['popularTitles']['edges'])) {
-            foreach ($data['data']['popularTitles']['edges'] as $edge) {
-                $node = $edge['node'];
-                $content = $node['content'] ?? [];
-                
-                // Extraer ID de Netflix de la URL de oferta
-                $netflixId = null;
-                foreach ($node['offers'] ?? [] as $offer) {
-                    if ($offer['package']['shortName'] === 'nfx') {
-                        // Extraer solo números de la URL
-                        preg_match('/\/title\/(\d+)/', $offer['standardWebURL'], $idMatch);
-                        if (!empty($idMatch[1])) {
-                            $netflixId = $idMatch[1];
-                        }
-                        break;
-                    }
-                }
-
-                if ($netflixId) {
-                    $posterPath = $content['posterUrl'] ?? '';
-                    $poster = $posterPath ? str_replace('{profile}', 's592', $posterPath) : '';
-
-                    $results[] = [
-                        'id' => $netflixId,
-                        'title' => $content['title'] ?? 'Unknown',
-                        'type' => 'movie', 
-                        'poster' => $poster,
-                        'watch_url' => "https://www.netflix.com/watch/{$netflixId}",
-                        'year' => $content['originalReleaseYear'] ?? null,
-                        'description' => $content['shortDescription'] ?? '',
-                        'source' => 'justwatch_direct'
-                    ];
-                }
-            }
+        try {
+            $results = app(OttSyncService::class)->search($cleanQuery, 'netflix');
+            return response()->json($results);
+        } catch (\Throwable $e) {
+            Log::error('OttSyncController::searchNetflixInternal error: ' . $e->getMessage(), [
+                'query' => $cleanQuery,
+            ]);
+            return response()->json([]);
         }
-
-        return response()->json($results);
     }
 
     public function searchProvider(Request $request, string $provider): JsonResponse
