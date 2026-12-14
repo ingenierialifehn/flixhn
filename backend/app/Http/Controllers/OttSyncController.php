@@ -324,114 +324,68 @@ class OttSyncController extends Controller
     }
 
     /**
-     * Búsqueda robusta global usando OttSyncService::searchAllPlatforms (JustWatch prioridad #1)
-     * con respaldo directo a searchViaJustWatch para Netflix, ignorando cookies rotas.
+     * Búsqueda directa en Netflix a través de JustWatch GraphQL API.
      */
-    public function searchNetflixInternal(Request $request, ?string $query = null)
+    public function searchNetflixInternal(Request $request)
     {
-        $rawQuery = $query ?? $request->route('query');
-        if ($rawQuery === null || trim((string) $rawQuery) === '') {
-            $rawQuery = $request->input('query') ?: $request->input('q', '');
+        $query = $request->input('query', '');
+
+        // Llamada directa a JustWatch API (sin pasar por tus servicios complejos)
+        $ch = curl_init("https://apis.justwatch.com/graphql");
+        $payload = json_encode([
+            'query' => 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 20) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }',
+            'variables' => [
+                'country' => 'US',
+                'searchFilter' => [
+                    'searchQuery' => $query,
+                    'packages' => ['nfx'],
+                ],
+            ],
+        ]);
+
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => $payload,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json'],
+            CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+            CURLOPT_TIMEOUT => 10,
+        ]);
+
+        $response = curl_exec($ch);
+        curl_close($ch);
+
+        $data = json_decode($response, true);
+        $results = [];
+
+        if (isset($data['data']['popularTitles']['edges'])) {
+            foreach ($data['data']['popularTitles']['edges'] as $edge) {
+                $node = $edge['node'];
+                $content = $node['content'];
+
+                // Normalizar al formato de FlixHn
+                $netflixId = null;
+                foreach ($node['offers'] ?? [] as $offer) {
+                    if ($offer['package']['shortName'] === 'nfx') {
+                        $netflixId = preg_replace('/[^0-9]/', '', parse_url($offer['standardWebURL'], PHP_URL_PATH));
+                        break;
+                    }
+                }
+
+                if ($netflixId) {
+                    $results[] = [
+                        'id' => $netflixId,
+                        'title' => $content['title'],
+                        'type' => 'movie',
+                        'poster' => 'https://images.justwatch.com' . str_replace('{profile}', 's592', $content['posterUrl']),
+                        'watch_url' => "https://www.netflix.com/watch/{$netflixId}",
+                        'year' => $content['originalReleaseYear'] ?? null
+                    ];
+                }
+            }
         }
-        $cleanQuery = trim((string) $rawQuery);
 
-        $isV1DirectRoute = $request->is('api/v1/netflix/search-internal');
-
-        if ($cleanQuery === '') {
-            if ($request->wantsJson() || $request->is('api/*')) {
-                if ($isV1DirectRoute) {
-                    return response()->json([]);
-                }
-
-                return response()->json([
-                    'success'      => true,
-                    'source'       => 'justwatch',
-                    'query'        => '',
-                    'viewData'     => ['query' => '', 'results' => [], 'totalResults' => 0],
-                    'results'      => [],
-                    'totalResults' => 0,
-                ]);
-            }
-            return redirect()->route('admin.ott-sync.index');
-        }
-
-        $sessionData = $this->resolveNetflixSession();
-
-        try {
-            // FORZAR el uso del motor global que ya funciona
-            // Esto ignora las cookies rotas para la búsqueda
-            $service = new OttSyncService();
-
-            // Usamos searchAllPlatforms que usa JustWatch como prioridad #1
-            $results = $service->searchAllPlatforms($cleanQuery);
-
-            // Si por alguna razón searchAllPlatforms falla (raro), intentamos fallback directo
-            if (empty($results)) {
-                $results = $service->searchViaJustWatch($cleanQuery, ['netflix']);
-            }
-
-            $viewData = [
-                'query'        => $cleanQuery,
-                'results'      => $results,
-                'totalResults' => count($results),
-            ];
-
-            if ($request->wantsJson() || $request->is('api/*')) {
-                if ($isV1DirectRoute) {
-                    return response()->json($results);
-                }
-
-                return response()->json([
-                    'success'      => true,
-                    'source'       => 'justwatch',
-                    'query'        => $cleanQuery,
-                    'viewData'     => $viewData,
-                    'results'      => $results,
-                    'totalResults' => count($results),
-                ]);
-            }
-
-            $userName = $sessionData?->user_name
-                ?? ($sessionData?->session_metadata['user_name']
-                ?? 'Usuario Netflix');
-
-            $totalWatched = 0;
-            try {
-                if (Schema::hasTable('ott_contents')) {
-                    $totalWatched = OttContent::whereNotNull('local_file_path')->count();
-                }
-            } catch (\Throwable $e) {}
-
-            return view('admin.ott-sync.search-results', [
-                'viewData'     => $viewData,
-                'results'      => $results,
-                'totalResults' => count($results),
-                'sessionId'    => $sessionData?->id,
-                'sessionData'  => $sessionData,
-                'userName'     => $userName,
-                'totalWatched' => $totalWatched,
-                'status'       => 'connected',
-            ]);
-        } catch (\Throwable $e) {
-            Log::error("searchNetflixInternal (JustWatch) error: " . $e->getMessage());
-
-            if ($request->wantsJson() || $request->is('api/*')) {
-                if ($isV1DirectRoute) {
-                    return response()->json([]);
-                }
-
-                return response()->json([
-                    'success'      => false,
-                    'source'       => 'justwatch',
-                    'query'        => $cleanQuery,
-                    'results'      => [],
-                    'totalResults' => 0,
-                    'message'      => $e->getMessage(),
-                ], 500);
-            }
-
-            return redirect()->route('admin.ott-sync.index');
-        }
+        return response()->json($results);
     }
 
     public function searchProvider(Request $request, string $provider): JsonResponse
