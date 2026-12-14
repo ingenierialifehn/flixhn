@@ -328,58 +328,74 @@ class OttSyncController extends Controller
      */
     public function searchNetflixInternal(Request $request)
     {
-        $query = $request->input('query', '');
+        $query = trim($request->input('query', ''));
+        if ($query === '') {
+            return response()->json([]);
+        }
 
-        // Llamada directa a JustWatch API (sin pasar por tus servicios complejos)
-        $ch = curl_init("https://apis.justwatch.com/graphql");
-        $payload = json_encode([
-            'query' => 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 20) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }',
-            'variables' => [
-                'country' => 'US',
-                'searchFilter' => [
-                    'searchQuery' => $query,
-                    'packages' => ['nfx'],
-                ],
-            ],
-        ]);
-
+        // 1. Llamada directa y simple a JustWatch (sin capas intermedias)
+        $ch = curl_init();
         curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => $payload,
+            CURLOPT_URL => 'https://apis.justwatch.com/graphql',
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json'],
-            CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-            CURLOPT_TIMEOUT => 10,
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => json_encode([
+                'query' => 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 20) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }',
+                'variables' => [
+                    'country' => 'US',
+                    'searchFilter' => [
+                        'searchQuery' => $query,
+                        'packages' => ['nfx'],
+                    ],
+                ],
+            ]),
+            CURLOPT_HTTPHEADER => [
+                'Content-Type: application/json',
+                'Accept: application/json',
+                'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            ],
+            CURLOPT_TIMEOUT => 10
         ]);
 
         $response = curl_exec($ch);
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
 
+        // 2. Parseo estricto
         $data = json_decode($response, true);
         $results = [];
 
-        if (isset($data['data']['popularTitles']['edges'])) {
+        if ($httpCode === 200 && isset($data['data']['popularTitles']['edges'])) {
             foreach ($data['data']['popularTitles']['edges'] as $edge) {
                 $node = $edge['node'];
-                $content = $node['content'];
-
-                // Normalizar al formato de FlixHn
+                $content = $node['content'] ?? [];
+                
+                // Extraer ID de Netflix de la URL de oferta
                 $netflixId = null;
                 foreach ($node['offers'] ?? [] as $offer) {
                     if ($offer['package']['shortName'] === 'nfx') {
-                        $netflixId = preg_replace('/[^0-9]/', '', parse_url($offer['standardWebURL'], PHP_URL_PATH));
+                        // Extraer solo números de la URL
+                        preg_match('/\/title\/(\d+)/', $offer['standardWebURL'], $idMatch);
+                        if (!empty($idMatch[1])) {
+                            $netflixId = $idMatch[1];
+                        }
                         break;
                     }
                 }
 
                 if ($netflixId) {
+                    $posterPath = $content['posterUrl'] ?? '';
+                    $poster = $posterPath ? str_replace('{profile}', 's592', $posterPath) : '';
+
                     $results[] = [
                         'id' => $netflixId,
-                        'title' => $content['title'],
-                        'type' => 'movie',
-                        'poster' => 'https://images.justwatch.com' . str_replace('{profile}', 's592', $content['posterUrl']),
+                        'title' => $content['title'] ?? 'Unknown',
+                        'type' => 'movie', 
+                        'poster' => $poster,
                         'watch_url' => "https://www.netflix.com/watch/{$netflixId}",
-                        'year' => $content['originalReleaseYear'] ?? null
+                        'year' => $content['originalReleaseYear'] ?? null,
+                        'description' => $content['shortDescription'] ?? '',
+                        'source' => 'justwatch_direct'
                     ];
                 }
             }
