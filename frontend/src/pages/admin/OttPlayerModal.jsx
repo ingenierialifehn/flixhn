@@ -1,5 +1,6 @@
 import React, { useRef, useState, useEffect, useCallback } from 'react';
 import Hls from 'hls.js';
+import dashjs from 'dashjs';
 import {
   X,
   ExternalLink,
@@ -13,7 +14,8 @@ import {
 
 /**
  * OttPlayerModal
- * Reproductor HLS (HLS.js) y On-Net embebido en el panel admin/ott-sync.
+ * Reproductor DASH (dash.js), HLS (HLS.js) y On-Net embebido en el panel admin/ott-sync.
+ * - Si recibe un manifiesto DASH (.mpd), carga el flujo mediante dash.js (MSE).
  * - Si recibe una URL normalizada /watch/{ID} o un manifiesto HLS (.m3u8), carga el flujo mediante HLS.js (MSE).
  * - Si recibe un archivo local On-Net (.mp4), reproduce por streaming HTTP 206 Partial Content.
  */
@@ -24,12 +26,19 @@ export default function OttPlayerModal({
 }) {
   const videoRef = useRef(null);
   const hlsRef = useRef(null);
+  const dashRef = useRef(null);
   const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [errorDetail, setErrorDetail] = useState('');
   const [retrySeed, setRetrySeed] = useState(0);
 
-  const destroyHls = useCallback(() => {
+  const destroyPlayers = useCallback(() => {
+    if (dashRef.current) {
+      try {
+        dashRef.current.reset();
+      } catch {}
+      dashRef.current = null;
+    }
     if (hlsRef.current) {
       try {
         hlsRef.current.destroy();
@@ -69,16 +78,18 @@ export default function OttPlayerModal({
     (media ? `/api/media/stream?path=${encodeURIComponent(rawPath)}&title=${encodeURIComponent(media.title || 'FlixHN')}` : '');
   const videoUrl = media?.videoUrl || media?.video_url || streamUrl;
 
-  const isHlsMode = Boolean(videoUrl && videoUrl.includes('.m3u8'));
+  const isDashMode = Boolean(videoUrl && (videoUrl.includes('.mpd') || media?.streamType === 'dash'));
+  const isHlsMode = Boolean(!isDashMode && videoUrl && videoUrl.includes('.m3u8'));
+  const isAdaptiveMode = isDashMode || isHlsMode;
 
-  const displaySourceUrl = isHlsMode
+  const displaySourceUrl = isAdaptiveMode
     ? videoUrl
     : (media?.videoUrl || media?.video_url || media?.streamUrl || watchUrl || rawPath);
 
-  // Inicializar reproductor HLS.js o fuente directa (MP4 / fallback)
+  // Inicializar reproductor DASH (dash.js), HLS (HLS.js) o fuente directa (MP4 / fallback)
   useEffect(() => {
     if (!isOpen || !media || !videoUrl) {
-      destroyHls();
+      destroyPlayers();
       return;
     }
 
@@ -88,27 +99,41 @@ export default function OttPlayerModal({
     const video = videoRef.current;
     if (!video) return;
 
-    destroyHls();
+    destroyPlayers();
 
-    let hls = null;
-
-    // Detectar tipo de contenido
-    const isHls = videoUrl.includes('.m3u8');
+    let player = null;
 
     const loadDirectVideo = () => {
-      if (hls) {
-        try {
-          hls.destroy();
-        } catch {}
-        hls = null;
-        hlsRef.current = null;
-      }
+      destroyPlayers();
+      player = null;
       video.src = videoUrl;
       video.load();
       video.play().catch((e) => console.log('Play failed', e));
     };
 
-    if (isHls && Hls.isSupported()) {
+    if (isDashMode) {
+      // Reproductor DASH (.mpd)
+      console.log('[FlixGrab OttPlayerModal] Inicializando reproductor DASH (dash.js):', {
+        title: media.title,
+        netflixId: media.netflixId || media.netflix_id || null,
+        watchUrl: watchUrl || videoUrl,
+        videoUrl,
+      });
+
+      const dashPlayer = dashjs.MediaPlayer().create();
+      dashRef.current = dashPlayer;
+      player = dashPlayer;
+
+      dashPlayer.on(dashjs.MediaPlayer.events.ERROR, (event) => {
+        console.error('[FlixGrab OttPlayerModal] Error DASH:', event);
+        const msg = event?.error?.message || event?.error?.code || 'No se pudo reproducir el manifiesto DASH (.mpd).';
+        setErrorDetail(`Error DASH: ${msg}`);
+        setLoadError(true);
+      });
+
+      dashPlayer.initialize(video, videoUrl, true);
+    } else if (isHlsMode && Hls.isSupported()) {
+      // Reproductor HLS (.m3u8)
       console.log('[FlixGrab OttPlayerModal] Inicializando reproductor HLS.js:', {
         title: media.title,
         netflixId: media.netflixId || media.netflix_id || null,
@@ -116,12 +141,13 @@ export default function OttPlayerModal({
         videoUrl,
       });
 
-      hls = new Hls({
+      const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: true,
         backBufferLength: 60,
       });
       hlsRef.current = hls;
+      player = hls;
 
       hls.loadSource(videoUrl);
       hls.attachMedia(video);
@@ -141,29 +167,36 @@ export default function OttPlayerModal({
         }
       });
     } else {
-      // Si es MP4 o falla HLS, cargar directamente
+      // Fallback MP4 directo
       console.log('[FlixGrab OttPlayerModal] Reproducción directa activa:', { media, rawPath, videoUrl });
       loadDirectVideo();
     }
 
     return () => {
-      if (hls) {
+      if (player) {
         try {
-          hls.destroy();
+          if (typeof player.reset === 'function') {
+            player.reset();
+          } else if (typeof player.destroy === 'function') {
+            player.destroy();
+          }
         } catch {}
       }
-      destroyHls();
+      destroyPlayers();
       if (video) {
         video.pause();
         video.removeAttribute('src');
         video.load();
       }
     };
-  }, [isOpen, media, videoUrl, watchUrl, rawPath, retrySeed, destroyHls]);
+  }, [isOpen, media, videoUrl, watchUrl, rawPath, isDashMode, isHlsMode, retrySeed, destroyPlayers]);
 
   if (!isOpen || !media) return null;
 
-  const quality = media.quality || media.quality_available || (isHlsMode ? 'HLS / Watch' : '4K HDR On-Net');
+  const quality =
+    media.quality ||
+    media.quality_available ||
+    (isDashMode ? 'DASH / MPD' : isHlsMode ? 'HLS / Watch' : '4K HDR On-Net');
 
   const handleCopyPath = () => {
     navigator.clipboard.writeText(displaySourceUrl);
@@ -187,7 +220,12 @@ export default function OttPlayerModal({
         {/* Cabecera Superior del Reproductor */}
         <div className="flex items-center justify-between px-5 py-3.5 bg-gradient-to-r from-[#141b2d] to-[#0f172a] border-b border-zinc-800">
           <div className="flex items-center gap-3 min-w-0">
-            {isHlsMode ? (
+            {isDashMode ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-400 border border-amber-500/40 shrink-0">
+                <Radio className="w-3 h-3 animate-pulse" />
+                ▶ Reproductor DASH
+              </span>
+            ) : isHlsMode ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-red-600/20 text-red-400 border border-red-500/40 shrink-0">
                 <Radio className="w-3 h-3 animate-pulse" />
                 ▶ Reproductor HLS
@@ -233,13 +271,17 @@ export default function OttPlayerModal({
           </div>
         </div>
 
-        {/* Contenedor de Video Embebido (HLS.js / HTML5) */}
+        {/* Contenedor de Video Embebido (DASH.js / HLS.js / HTML5) */}
         <div className="relative w-full aspect-video bg-black flex items-center justify-center overflow-hidden">
           {loadError ? (
             <div className="text-center p-8 space-y-3 max-w-md">
               <Film className="w-12 h-12 text-zinc-600 mx-auto" />
               <h3 className="text-sm font-bold text-zinc-200">
-                {isHlsMode ? 'Flujo HLS / Watch no disponible directamente en el navegador' : 'Archivo en Buffer perimetral On-Net'}
+                {isDashMode
+                  ? 'Flujo DASH (.mpd) no disponible directamente en el navegador'
+                  : isHlsMode
+                    ? 'Flujo HLS / Watch no disponible directamente en el navegador'
+                    : 'Archivo en Buffer perimetral On-Net'}
               </h3>
               <p className="text-xs text-zinc-400">
                 {errorDetail || 'El archivo físico local está siendo aprovisionado en el almacenamiento perimetral.'}
@@ -275,7 +317,7 @@ export default function OttPlayerModal({
               preload="auto"
               poster={media.poster || media.poster_url || undefined}
               onError={() => {
-                if (!hlsRef.current && videoRef.current?.getAttribute('src')) {
+                if (!hlsRef.current && !dashRef.current && videoRef.current?.getAttribute('src')) {
                   setErrorDetail(`No se pudo reproducir el video desde ${videoUrl}.`);
                   setLoadError(true);
                 }
@@ -289,13 +331,15 @@ export default function OttPlayerModal({
         <div className="p-4 bg-[#0a0f1d] border-t border-zinc-800 space-y-3 text-xs">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-zinc-400 min-w-0">
-              {isHlsMode ? (
+              {isDashMode ? (
+                <Radio className="w-4 h-4 text-amber-400 shrink-0" />
+              ) : isHlsMode ? (
                 <Radio className="w-4 h-4 text-red-400 shrink-0" />
               ) : (
                 <HardDrive className="w-4 h-4 text-sky-400 shrink-0" />
               )}
               <span className="font-semibold text-zinc-300 shrink-0">
-                {isHlsMode ? 'URL Normalizada (/watch):' : 'Ruta Física On-Net:'}
+                {isDashMode ? 'Manifiesto DASH (.mpd):' : isHlsMode ? 'URL Normalizada (/watch):' : 'Ruta Física On-Net:'}
               </span>
               <code
                 data-path={displaySourceUrl}
@@ -319,7 +363,7 @@ export default function OttPlayerModal({
               ) : (
                 <>
                   <Copy className="w-3.5 h-3.5 text-zinc-400" />
-                  <span>{isHlsMode ? 'Copiar URL' : 'Copiar Ruta'}</span>
+                  <span>{isAdaptiveMode ? 'Copiar URL' : 'Copiar Ruta'}</span>
                 </>
               )}
             </button>
@@ -329,13 +373,13 @@ export default function OttPlayerModal({
             <div>
               <span className="text-zinc-500 block">Protocolo:</span>
               <span className="font-mono font-medium text-zinc-300">
-                {isHlsMode ? 'HLS.js (MSE / m3u8)' : 'HTTP 206 Partial Content'}
+                {isDashMode ? 'DASH.js (MSE / mpd)' : isHlsMode ? 'HLS.js (MSE / m3u8)' : 'HTTP 206 Partial Content'}
               </span>
             </div>
             <div>
               <span className="text-zinc-500 block">Entrega:</span>
               <span className="font-mono font-medium text-emerald-400">
-                {isHlsMode ? 'Netflix Watch Normalizado' : 'Nodo Perimetral ISP'}
+                {isDashMode ? 'Manifiesto DASH Adaptativo' : isHlsMode ? 'Netflix Watch Normalizado' : 'Nodo Perimetral ISP'}
               </span>
             </div>
             <div>
@@ -347,7 +391,7 @@ export default function OttPlayerModal({
             <div>
               <span className="text-zinc-500 block">Motor:</span>
               <span className="font-mono font-medium text-sky-400">
-                {isHlsMode ? 'FlixHN HLS Player' : '< 2.4 ms (On-Net)'}
+                {isDashMode ? 'FlixHN DASH Player' : isHlsMode ? 'FlixHN HLS Player' : '< 2.4 ms (On-Net)'}
               </span>
             </div>
           </div>
