@@ -991,73 +991,11 @@ class OttSyncService
     }
 
     /**
-     * Busca títulos usando una combinación de extracción interna y JustWatch (Fallback)
+     * Búsqueda Robusta: delega en search() (JustWatch primero con fallback interno).
      */
     public function searchNetflixInternal($query, $cookies = ''): array
     {
-        // 1. Intentar primero con JustWatch (Motor Global - Más estable)
-        try {
-            $url = "https://watchapi.netflix.com/search/title?query=" . urlencode($query);
-            $ch = curl_init();
-            curl_setopt_array($ch, [
-                CURLOPT_URL => $url,
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                CURLOPT_TIMEOUT => 10
-            ]);
-            $response = curl_exec($ch);
-            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
-
-            if ($httpCode === 200 && !empty($response)) {
-                $data = json_decode($response, true);
-                if (!empty($data['items'])) {
-                    return $this->normalizeResults($data['items']);
-                }
-            }
-        } catch (\Exception $e) {
-            // Ignorar error y pasar al siguiente intento
-        }
-
-        // 2. Fallback: Buscar en la página de búsqueda web de Netflix
-        try {
-            $searchUrl = "https://www.netflix.com/search?q=" . urlencode($query);
-            $ch = curl_init();
-            curl_setopt_array($ch, [
-                CURLOPT_URL => $searchUrl,
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_USERAGENT => "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                CURLOPT_COOKIEFILE => '/home/server01/MediaImporter/configs/Cookies/netflix.json', // Ajusta la ruta si es otra
-                CURLOPT_TIMEOUT => 10
-            ]);
-            $html = curl_exec($ch);
-            curl_close($ch);
-
-            if ($html) {
-                // Expresión Regular Corregida para extraer IDs
-                // Buscamos patrones como "id":81744537 dentro del JSON incrustado
-                $pattern = '/"id"\s*:\s*(\d+)/';
-
-                if (preg_match_all($pattern, $html, $matches)) {
-                    $ids = array_values(array_unique($matches[1]));
-                    // Devolver resultados basados en los IDs encontrados (simulado o buscado por ID)
-                    // Para simplificar, devolvemos los IDs encontrados para que el frontend los use
-                    return array_map(function ($id) {
-                        return [
-                            'id' => $id,
-                            'title' => "Título ID: {$id}", // Placeholder hasta que tengas metadatos
-                            'type' => 'movie',
-                            'poster' => '',
-                            'watch_url' => "https://www.netflix.com/watch/{$id}"
-                        ];
-                    }, $ids);
-                }
-            }
-        } catch (\Exception $e) {
-            // Si todo falla, retornar array vacío
-        }
-
-        return [];
+        return $this->search($query);
     }
 
     /**
@@ -2410,10 +2348,10 @@ class OttSyncService
     }
 
     /**
-     * Busca títulos usando JustWatch (Motor Global) con fallback a extracción interna corregida.
+     * Búsqueda Robusta: Usa JustWatch siempre (evita problemas de cookies)
      */
     public function search($query) {
-        // 1. MOTOR PRINCIPAL: JustWatch API (Estable y siempre funciona)
+        // 1. MOTOR GLOBAL: JustWatch API (Siempre funciona, no requiere cookies)
         try {
             $url = "https://watchapi.netflix.com/search/title?query=" . urlencode($query);
             $ch = curl_init();
@@ -2434,18 +2372,18 @@ class OttSyncService
                 }
             }
         } catch (\Exception $e) {
-            // Si JustWatch falla, intentamos el método interno
+            // Si falla, intentamos fallback interno
         }
 
-        // 2. FALLBACK: Extracción interna de Netflix (Regex Corregida)
+        // 2. FALLBACK INTERNO (Solo si JustWatch falla)
         try {
             $searchUrl = "https://www.netflix.com/search?q=" . urlencode($query);
             $ch = curl_init();
 
-            // Usar las cookies que tengas disponibles
+            // Ruta flexible de cookies
             $cookieFile = '/home/server01/MediaImporter/configs/Cookies/netflix.json';
             if (!file_exists($cookieFile)) {
-                $cookieFile = '/home/server01/fixed_cookies.txt'; // Fallback al archivo antiguo
+                $cookieFile = '/home/server01/fixed_cookies.txt'; 
             }
 
             curl_setopt_array($ch, [
@@ -2459,15 +2397,12 @@ class OttSyncService
             curl_close($ch);
 
             if ($html) {
-                // EXPRESIÓN REGULAR CORREGIDA:
-                // Buscamos "id" seguido de dos puntos y números. 
-                // El patrón original probablemente tenía un ] sin escapar.
+                // Regex segura para extraer IDs
                 $pattern = '/"id"\s*:\s*(\d+)/';
 
                 if (preg_match_all($pattern, $html, $matches)) {
                     $ids = array_unique($matches[1]);
 
-                    // Retornamos los IDs encontrados como resultados temporales
                     return array_map(function($id) {
                         return [
                             'id' => $id,
@@ -2480,14 +2415,14 @@ class OttSyncService
                 }
             }
         } catch (\Exception $e) {
-            // Ignorar errores internos
+            // Ignorar errores
         }
 
         return [];
     }
 
     /**
-     * Normaliza los resultados de JustWatch al formato de FlixHn
+     * Normaliza resultados de JustWatch
      */
     private function normalizeResults($items) {
         $results = [];
