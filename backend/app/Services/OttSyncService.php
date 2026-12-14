@@ -112,11 +112,16 @@ class OttSyncService
         }
 
         $p = strtolower(trim($platform));
-        if ($p === 'disney' || $p === 'disneyplus') return 'disney_plus';
-        if ($p === 'max' || $p === 'hbo') return 'hbo_max';
-        if ($p === 'prime' || $p === 'prime_video') return 'amazon_prime';
-        if ($p === 'apple') return 'apple_tv';
-        if ($p === 'paramount_plus') return 'paramount';
+        if ($p === 'disney' || $p === 'disneyplus')
+            return 'disney_plus';
+        if ($p === 'max' || $p === 'hbo')
+            return 'hbo_max';
+        if ($p === 'prime' || $p === 'prime_video')
+            return 'amazon_prime';
+        if ($p === 'apple')
+            return 'apple_tv';
+        if ($p === 'paramount_plus')
+            return 'paramount';
 
         return $p;
     }
@@ -126,7 +131,8 @@ class OttSyncService
      */
     public static function toDbProviderKey(string $platform): string
     {
-        if ($platform === 'disney_plus') return 'disney';
+        if ($platform === 'disney_plus')
+            return 'disney';
         return $platform;
     }
 
@@ -147,16 +153,54 @@ class OttSyncService
         if (!empty($title)) {
             $clean = mb_strtolower(trim($title));
             $knownSeries = [
-                'pokemon', 'pokémon', 'loki', 'stranger things', 'hawkeye', 'daredevil',
-                'squid game', 'el juego del calamar', 'rebelde', 'invencible', 'invincible',
-                'jack ryan', 'the last of us', 'house of the dragon', 'la casa del drag',
-                'peacemaker', 'el pacificador', 'lupin', 'into the night', 'dahmer',
-                'arcane', 'mandalorian', 'the boys', 'fallout', 'ted lasso', 'halo',
-                'rings of power', 'anillos de poder', 'helluva boss', 'hermanos de sangre',
-                'el mentalista', 'the mentalist', 'boba fett', 'ms. marvel', 'caballero luna',
-                'moon knight', 'secret invasion', 'invasion secreta', 'invasión secreta',
-                'serie pokémon', 'serie pokemon', 'naruto', 'one piece', 'dragon ball',
-                'attack on titan', 'shingeki', 'demon slayer', 'kimetsu'
+                'pokemon',
+                'pokémon',
+                'loki',
+                'stranger things',
+                'hawkeye',
+                'daredevil',
+                'squid game',
+                'el juego del calamar',
+                'rebelde',
+                'invencible',
+                'invincible',
+                'jack ryan',
+                'the last of us',
+                'house of the dragon',
+                'la casa del drag',
+                'peacemaker',
+                'el pacificador',
+                'lupin',
+                'into the night',
+                'dahmer',
+                'arcane',
+                'mandalorian',
+                'the boys',
+                'fallout',
+                'ted lasso',
+                'halo',
+                'rings of power',
+                'anillos de poder',
+                'helluva boss',
+                'hermanos de sangre',
+                'el mentalista',
+                'the mentalist',
+                'boba fett',
+                'ms. marvel',
+                'caballero luna',
+                'moon knight',
+                'secret invasion',
+                'invasion secreta',
+                'invasión secreta',
+                'serie pokémon',
+                'serie pokemon',
+                'naruto',
+                'one piece',
+                'dragon ball',
+                'attack on titan',
+                'shingeki',
+                'demon slayer',
+                'kimetsu'
             ];
             foreach ($knownSeries as $ks) {
                 if (str_contains($clean, $ks)) {
@@ -190,7 +234,8 @@ class OttSyncService
                     $connected[] = $norm;
                 }
             }
-        } catch (\Throwable $e) {}
+        } catch (\Throwable $e) {
+        }
 
         try {
             $accounts = DB::table('ott_provider_accounts')
@@ -204,7 +249,8 @@ class OttSyncService
                     $connected[] = $norm;
                 }
             }
-        } catch (\Throwable $e) {}
+        } catch (\Throwable $e) {
+        }
 
         // Si no se encontraron cuentas en ott_provider_accounts, buscar sesiones activas con refresh_token
         if (empty($connected)) {
@@ -221,7 +267,8 @@ class OttSyncService
                         $connected[] = $norm;
                     }
                 }
-            } catch (\Throwable $e) {}
+            } catch (\Throwable $e) {
+            }
         }
 
         // Si y solo si no existe ninguna cuenta conectada ni sesión activa, recurrir a ott_provider_configs
@@ -239,7 +286,8 @@ class OttSyncService
                         $connected[] = $norm;
                     }
                 }
-            } catch (\Throwable $e) {}
+            } catch (\Throwable $e) {
+            }
         }
 
         if (empty($connected)) {
@@ -258,10 +306,23 @@ class OttSyncService
     {
         $str = mb_strtolower($str);
         $map = [
-            'á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' => 'u',
-            'à' => 'a', 'è' => 'e', 'ì' => 'i', 'ò' => 'o', 'ù' => 'u',
-            'ä' => 'a', 'ë' => 'e', 'ï' => 'i', 'ö' => 'o', 'ü' => 'u',
-            'ñ' => 'n', 'ç' => 'c'
+            'á' => 'a',
+            'é' => 'e',
+            'í' => 'i',
+            'ó' => 'o',
+            'ú' => 'u',
+            'à' => 'a',
+            'è' => 'e',
+            'ì' => 'i',
+            'ò' => 'o',
+            'ù' => 'u',
+            'ä' => 'a',
+            'ë' => 'e',
+            'ï' => 'i',
+            'ö' => 'o',
+            'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c'
         ];
         return strtr($str, $map);
     }
@@ -374,22 +435,22 @@ class OttSyncService
     {
         $norm = self::normalizePlatformKey($platform) ?: strtolower(trim($platform));
         $map = [
-            'netflix'        => 'nfx',
-            'disney'         => 'dnp',
-            'disney_plus'    => 'dnp',
-            'hbo_max'        => 'hbm',
-            'max'            => 'hbm',
-            'amazon_prime'   => 'prv',
-            'prime_video'    => 'prv',
-            'apple_tv'       => 'atp',
-            'apple_tv_plus'  => 'atp',
-            'paramount'      => 'pmt',
+            'netflix' => 'nfx',
+            'disney' => 'dnp',
+            'disney_plus' => 'dnp',
+            'hbo_max' => 'hbm',
+            'max' => 'hbm',
+            'amazon_prime' => 'prv',
+            'prime_video' => 'prv',
+            'apple_tv' => 'atp',
+            'apple_tv_plus' => 'atp',
+            'paramount' => 'pmt',
             'paramount_plus' => 'pmt',
-            'crunchyroll'    => 'cru',
-            'vix'            => 'vix',
-            'star_plus'      => 'srp',
-            'claro_video'    => 'clv',
-            'mubi'           => 'mbi',
+            'crunchyroll' => 'cru',
+            'vix' => 'vix',
+            'star_plus' => 'srp',
+            'claro_video' => 'clv',
+            'mubi' => 'mbi',
         ];
         return $map[$norm] ?? 'nfx';
     }
@@ -401,22 +462,22 @@ class OttSyncService
     {
         $norm = self::normalizePlatformKey($platform) ?: strtolower(trim($platform));
         $map = [
-            'netflix'        => ['nfx', 'nfk'],
-            'disney'         => ['dnp'],
-            'disney_plus'    => ['dnp'],
-            'hbo_max'        => ['mxx', 'hbm', 'max', 'hbo'],
-            'max'            => ['mxx', 'hbm', 'max', 'hbo'],
-            'amazon_prime'   => ['prv', 'amp', 'amz'],
-            'prime_video'    => ['prv', 'amp', 'amz'],
-            'apple_tv'       => ['atp', 'atv', 'itu'],
-            'apple_tv_plus'  => ['atp', 'atv', 'itu'],
-            'paramount'      => ['pmp', 'ppp', 'ppa', 'ppe', 'pmt', 'pplus'],
+            'netflix' => ['nfx', 'nfk'],
+            'disney' => ['dnp'],
+            'disney_plus' => ['dnp'],
+            'hbo_max' => ['mxx', 'hbm', 'max', 'hbo'],
+            'max' => ['mxx', 'hbm', 'max', 'hbo'],
+            'amazon_prime' => ['prv', 'amp', 'amz'],
+            'prime_video' => ['prv', 'amp', 'amz'],
+            'apple_tv' => ['atp', 'atv', 'itu'],
+            'apple_tv_plus' => ['atp', 'atv', 'itu'],
+            'paramount' => ['pmp', 'ppp', 'ppa', 'ppe', 'pmt', 'pplus'],
             'paramount_plus' => ['pmp', 'ppp', 'ppa', 'ppe', 'pmt', 'pplus'],
-            'crunchyroll'    => ['cru'],
-            'vix'            => ['vix'],
-            'star_plus'      => ['srp'],
-            'claro_video'    => ['clv'],
-            'mubi'           => ['mbi'],
+            'crunchyroll' => ['cru'],
+            'vix' => ['vix'],
+            'star_plus' => ['srp'],
+            'claro_video' => ['clv'],
+            'mubi' => ['mbi'],
         ];
         return $map[$norm] ?? [self::resolvePlatformPackageKey($norm)];
     }
@@ -468,14 +529,14 @@ class OttSyncService
         $dbKey = self::toDbProviderKey($norm);
 
         $aliasGroups = [
-            'netflix'      => ['netflix'],
-            'disney_plus'  => ['disney', 'disney_plus', 'disneyplus', 'disney+'],
-            'hbo_max'      => ['hbo_max', 'max', 'hbo', 'hbomax'],
+            'netflix' => ['netflix'],
+            'disney_plus' => ['disney', 'disney_plus', 'disneyplus', 'disney+'],
+            'hbo_max' => ['hbo_max', 'max', 'hbo', 'hbomax'],
             'amazon_prime' => ['amazon_prime', 'prime_video', 'prime', 'amazon', 'primevideo'],
-            'apple_tv'     => ['apple_tv', 'apple', 'apple_tv_plus', 'appletv'],
-            'paramount'    => ['paramount', 'paramount_plus', 'paramountplus', 'paramount+'],
-            'crunchyroll'  => ['crunchyroll'],
-            'vix'          => ['vix'],
+            'apple_tv' => ['apple_tv', 'apple', 'apple_tv_plus', 'appletv'],
+            'paramount' => ['paramount', 'paramount_plus', 'paramountplus', 'paramount+'],
+            'crunchyroll' => ['crunchyroll'],
+            'vix' => ['vix'],
         ];
 
         $candidates = array_merge([$raw, $norm, $dbKey], $aliasGroups[$norm] ?? []);
@@ -554,7 +615,8 @@ class OttSyncService
                         $password = (string) ($cfgCreds['password'] ?? '');
                     }
                 }
-            } catch (\Throwable $e) {}
+            } catch (\Throwable $e) {
+            }
         }
 
         // Respaldo final de usuario en ott_sessions
@@ -568,19 +630,20 @@ class OttSyncService
                         $status = 'connected';
                     }
                 }
-            } catch (\Throwable $e) {}
+            } catch (\Throwable $e) {
+            }
         }
 
         return [
-            'provider'        => $dbKey,
-            'platform_name'   => $platformName,
-            'platform_color'  => $platformColor,
-            'connected'       => $status === 'connected',
-            'status'          => $status,
-            'account_name'    => $accountName !== '' ? $accountName : null,
-            'username'        => $username !== '' ? $username : null,
-            'password'        => $password !== '' ? $password : null,
-            'auth_method'     => $authMethod,
+            'provider' => $dbKey,
+            'platform_name' => $platformName,
+            'platform_color' => $platformColor,
+            'connected' => $status === 'connected',
+            'status' => $status,
+            'account_name' => $accountName !== '' ? $accountName : null,
+            'username' => $username !== '' ? $username : null,
+            'password' => $password !== '' ? $password : null,
+            'auth_method' => $authMethod,
             'has_credentials' => ($username !== '' || $password !== ''),
         ];
     }
@@ -594,12 +657,17 @@ class OttSyncService
                 ->first();
             if ($account && !empty($account->session_metadata['region'])) {
                 $region = strtoupper((string) $account->session_metadata['region']);
-                if (str_contains($region, 'HN')) return 'HN';
-                if (str_contains($region, 'US')) return 'US';
-                if (str_contains($region, 'ES')) return 'ES';
-                if (str_contains($region, 'MX')) return 'MX';
+                if (str_contains($region, 'HN'))
+                    return 'HN';
+                if (str_contains($region, 'US'))
+                    return 'US';
+                if (str_contains($region, 'ES'))
+                    return 'ES';
+                if (str_contains($region, 'MX'))
+                    return 'MX';
             }
-        } catch (\Throwable $e) {}
+        } catch (\Throwable $e) {
+        }
         return 'HN';
     }
 
@@ -716,27 +784,27 @@ class OttSyncService
         $offers = is_array($node['offers'] ?? null) ? $node['offers'] : [];
 
         $packageToPlatform = [
-            'nfx'   => 'netflix',
-            'nfk'   => 'netflix',
-            'dnp'   => 'disney',
-            'mxx'   => 'hbo_max',
-            'hbm'   => 'hbo_max',
-            'max'   => 'hbo_max',
-            'hbo'   => 'hbo_max',
-            'prv'   => 'amazon_prime',
-            'amp'   => 'amazon_prime',
-            'amz'   => 'amazon_prime',
-            'atp'   => 'apple_tv',
-            'atv'   => 'apple_tv',
-            'itu'   => 'apple_tv',
-            'pmp'   => 'paramount',
-            'ppp'   => 'paramount',
-            'ppa'   => 'paramount',
-            'ppe'   => 'paramount',
-            'pmt'   => 'paramount',
+            'nfx' => 'netflix',
+            'nfk' => 'netflix',
+            'dnp' => 'disney',
+            'mxx' => 'hbo_max',
+            'hbm' => 'hbo_max',
+            'max' => 'hbo_max',
+            'hbo' => 'hbo_max',
+            'prv' => 'amazon_prime',
+            'amp' => 'amazon_prime',
+            'amz' => 'amazon_prime',
+            'atp' => 'apple_tv',
+            'atv' => 'apple_tv',
+            'itu' => 'apple_tv',
+            'pmp' => 'paramount',
+            'ppp' => 'paramount',
+            'ppa' => 'paramount',
+            'ppe' => 'paramount',
+            'pmt' => 'paramount',
             'pplus' => 'paramount',
-            'cru'   => 'crunchyroll',
-            'vix'   => 'vix',
+            'cru' => 'crunchyroll',
+            'vix' => 'vix',
         ];
 
         if ($preferredPlatform !== null && $preferredPlatform !== '' && $preferredPlatform !== 'all') {
@@ -800,24 +868,24 @@ class OttSyncService
                 ->acceptJson()
                 ->withHeaders([
                     'Content-Type' => 'application/json',
-                    'User-Agent'   => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                 ])
                 ->post('https://apis.justwatch.com/graphql', [
-                    'query'     => $gql,
+                    'query' => $gql,
                     'variables' => [
-                        'country'      => $country,
+                        'country' => $country,
                         'searchFilter' => $searchFilter,
-                        'first'        => $first,
+                        'first' => $first,
                     ],
                 ]);
 
             if (!$response->successful()) {
                 Log::error('OttSyncService::queryJustWatchGraphQl HTTP error', [
-                    'status'   => $response->status(),
-                    'country'  => $country,
+                    'status' => $response->status(),
+                    'country' => $country,
                     'packages' => $packages,
-                    'query'    => $query,
-                    'body'     => mb_substr((string) $response->body(), 0, 400),
+                    'query' => $query,
+                    'body' => mb_substr((string) $response->body(), 0, 400),
                 ]);
                 return [];
             }
@@ -826,8 +894,8 @@ class OttSyncService
             if (!empty($data['errors'])) {
                 Log::error('OttSyncService::queryJustWatchGraphQl GraphQL errors', [
                     'country' => $country,
-                    'query'   => $query,
-                    'errors'  => $data['errors'],
+                    'query' => $query,
+                    'errors' => $data['errors'],
                 ]);
             }
 
@@ -835,9 +903,9 @@ class OttSyncService
             return is_array($edges) ? $edges : [];
         } catch (\Throwable $e) {
             Log::error('OttSyncService::queryJustWatchGraphQl exception: ' . $e->getMessage(), [
-                'country'  => $country,
+                'country' => $country,
                 'packages' => $packages,
-                'query'    => $query,
+                'query' => $query,
             ]);
             return [];
         }
@@ -896,19 +964,19 @@ class OttSyncService
                 ->withoutVerifying()
                 ->acceptJson()
                 ->get($baseUrl . $tmdbEndpoint, [
-                    'api_key'       => $apiKey,
-                    'query'         => $cleanQ,
-                    'language'      => $language,
+                    'api_key' => $apiKey,
+                    'query' => $cleanQ,
+                    'language' => $language,
                     'include_adult' => 'false',
-                    'page'          => 1,
+                    'page' => 1,
                 ]);
 
             if (!$response->successful()) {
                 Log::error('OttSyncService::searchViaTmdb HTTP error', [
-                    'status'   => $response->status(),
+                    'status' => $response->status(),
                     'endpoint' => $tmdbEndpoint,
-                    'query'    => $cleanQ,
-                    'body'     => mb_substr((string) $response->body(), 0, 300),
+                    'query' => $cleanQ,
+                    'body' => mb_substr((string) $response->body(), 0, 300),
                 ]);
                 return [];
             }
@@ -952,39 +1020,39 @@ class OttSyncService
                 $uniqueId = 'ott_' . $assignedPlatform . '_tmdb_' . $tmdbId;
 
                 $item = [
-                    'id'                    => $uniqueId,
-                    'tmdb_id'               => is_numeric($tmdbId) ? (int) $tmdbId : null,
-                    'netflix_id'            => null,
-                    'unique_id'             => $uniqueId,
-                    'title'                 => $title,
-                    'name'                  => $title,
-                    'original_title'        => $origTitle,
-                    'type'                  => $mediaType,
-                    'media_type'            => $mediaType,
-                    'poster'                => $poster,
-                    'poster_url'            => $poster,
-                    'backdrop_url'          => $backdrop,
-                    'watch_url'             => $offerLinks['web_url'],
-                    'url'                   => $offerLinks['web_url'],
-                    'title_url'             => $offerLinks['web_url'],
-                    'web_url'               => $offerLinks['web_url'],
-                    'app_url'               => $offerLinks['app_url'],
-                    'year'                  => $year,
-                    'release_year'          => $year,
-                    'genre'                 => $mediaType === 'series' ? 'Serie Original' : 'Película',
-                    'platform'              => $assignedPlatform,
-                    'provider'              => $assignedPlatform,
-                    'overview'              => $overview,
-                    'synopsis'              => $overview,
-                    'description'           => $overview,
-                    'status'                => 'remote_catalog',
-                    'source'                => 'tmdb',
-                    'available'             => false,
-                    'is_ott'                => true,
-                    'is_downloaded'         => false,
+                    'id' => $uniqueId,
+                    'tmdb_id' => is_numeric($tmdbId) ? (int) $tmdbId : null,
+                    'netflix_id' => null,
+                    'unique_id' => $uniqueId,
+                    'title' => $title,
+                    'name' => $title,
+                    'original_title' => $origTitle,
+                    'type' => $mediaType,
+                    'media_type' => $mediaType,
+                    'poster' => $poster,
+                    'poster_url' => $poster,
+                    'backdrop_url' => $backdrop,
+                    'watch_url' => $offerLinks['web_url'],
+                    'url' => $offerLinks['web_url'],
+                    'title_url' => $offerLinks['web_url'],
+                    'web_url' => $offerLinks['web_url'],
+                    'app_url' => $offerLinks['app_url'],
+                    'year' => $year,
+                    'release_year' => $year,
+                    'genre' => $mediaType === 'series' ? 'Serie Original' : 'Película',
+                    'platform' => $assignedPlatform,
+                    'provider' => $assignedPlatform,
+                    'overview' => $overview,
+                    'synopsis' => $overview,
+                    'description' => $overview,
+                    'status' => 'remote_catalog',
+                    'source' => 'tmdb',
+                    'available' => false,
+                    'is_ott' => true,
+                    'is_downloaded' => false,
                     'is_already_downloaded' => false,
-                    'is_available_locally'  => false,
-                    'localFilePath'         => null,
+                    'is_available_locally' => false,
+                    'localFilePath' => null,
                 ];
 
                 try {
@@ -1055,7 +1123,7 @@ class OttSyncService
 
             foreach ($edges as $edge) {
                 $entriesToNormalize[] = [
-                    'edge'              => $edge,
+                    'edge' => $edge,
                     'preferredPlatform' => null,
                 ];
             }
@@ -1072,7 +1140,7 @@ class OttSyncService
 
                 foreach ($edges as $edge) {
                     $entriesToNormalize[] = [
-                        'edge'              => $edge,
+                        'edge' => $edge,
                         'preferredPlatform' => $normPlatform,
                     ];
                 }
@@ -1146,38 +1214,38 @@ class OttSyncService
             $uniqueId = 'ott_' . $detectedPlatform . '_' . ($netflixId ?: $objectId);
 
             $item = [
-                'id'                    => $netflixId ?: $uniqueId,
-                'netflix_id'            => $netflixId,
-                'unique_id'             => $uniqueId,
-                'title'                 => $title,
-                'name'                  => $title,
-                'original_title'        => $origTitle,
-                'type'                  => $mediaType,
-                'media_type'            => $mediaType,
-                'poster'                => $poster,
-                'poster_url'            => $poster,
-                'backdrop_url'          => $poster,
-                'watch_url'             => $watchUrl,
-                'url'                   => $titleUrl,
-                'title_url'             => $titleUrl,
-                'web_url'               => $watchUrl,
-                'app_url'               => $appUrl,
-                'year'                  => $year,
-                'release_year'          => $year,
-                'genre'                 => $mediaType === 'series' ? 'Serie Original' : 'Largometraje',
-                'platform'              => $detectedPlatform,
-                'provider'              => $detectedPlatform,
-                'overview'              => $desc,
-                'synopsis'              => $desc,
-                'description'           => $desc,
-                'status'                => 'remote_catalog',
-                'source'                => 'justwatch',
-                'available'             => false,
-                'is_ott'                => true,
-                'is_downloaded'         => false,
+                'id' => $netflixId ?: $uniqueId,
+                'netflix_id' => $netflixId,
+                'unique_id' => $uniqueId,
+                'title' => $title,
+                'name' => $title,
+                'original_title' => $origTitle,
+                'type' => $mediaType,
+                'media_type' => $mediaType,
+                'poster' => $poster,
+                'poster_url' => $poster,
+                'backdrop_url' => $poster,
+                'watch_url' => $watchUrl,
+                'url' => $titleUrl,
+                'title_url' => $titleUrl,
+                'web_url' => $watchUrl,
+                'app_url' => $appUrl,
+                'year' => $year,
+                'release_year' => $year,
+                'genre' => $mediaType === 'series' ? 'Serie Original' : 'Largometraje',
+                'platform' => $detectedPlatform,
+                'provider' => $detectedPlatform,
+                'overview' => $desc,
+                'synopsis' => $desc,
+                'description' => $desc,
+                'status' => 'remote_catalog',
+                'source' => 'justwatch',
+                'available' => false,
+                'is_ott' => true,
+                'is_downloaded' => false,
                 'is_already_downloaded' => false,
-                'is_available_locally'  => false,
-                'localFilePath'         => null,
+                'is_available_locally' => false,
+                'localFilePath' => null,
             ];
 
             $matchesQuery = true;
@@ -1235,14 +1303,14 @@ class OttSyncService
     protected function parseNetflixHtml(string $html): array
     {
         $indexed = [];
-        $rawIds  = [];
+        $rawIds = [];
 
         if (!preg_match_all('~<script\b[^>]*>(.*?)</script>~is', $html, $scriptMatches)) {
             return [];
         }
 
         $assignPattern = '~(?:window\.)?(?:__NETFLIX__[A-Z0-9_]*|netflix\.reactContext)\s*=\s*(?:JSON\.parse\(\s*["\'](.*?)["\']\s*\)|(\{.*\}))\s*;?~is';
-        $idPattern     = '~\"(?:videoId|titleId|id|unifiedEntityId)\"\s*:\s*\"?(?:Video:)?(\d{6,10})\"?|\"(\d{7,9})\"\s*:\s*\{\s*\"(?:title|summary|boxart|name)\"~i';
+        $idPattern = '~\"(?:videoId|titleId|id|unifiedEntityId)\"\s*:\s*\"?(?:Video:)?(\d{6,10})\"?|\"(\d{7,9})\"\s*:\s*\{\s*\"(?:title|summary|boxart|name)\"~i';
 
         foreach ($scriptMatches[1] as $scriptContent) {
             if (stripos($scriptContent, '__NETFLIX__') === false && stripos($scriptContent, 'reactContext') === false) {
@@ -1276,9 +1344,9 @@ class OttSyncService
                 continue;
             }
 
-            $title     = null;
+            $title = null;
             $posterUrl = null;
-            $quotedId  = preg_quote((string) $id, '~');
+            $quotedId = preg_quote((string) $id, '~');
 
             if (preg_match('~\"' . $quotedId . '\"\s*:\s*\{[^{}]{0,1500}?\"(?:title|name)\"\s*:\s*\"((?:\\\\.|[^\"\\\\])+)\"~is', $fragment, $tm)) {
                 $title = stripcslashes($tm[1]);
@@ -1290,8 +1358,8 @@ class OttSyncService
 
             if ($title !== null && $title !== '') {
                 $indexed[$id] = [
-                    'id'         => (string) $id,
-                    'title'      => $title,
+                    'id' => (string) $id,
+                    'title' => $title,
                     'poster_url' => $posterUrl,
                 ];
             }
@@ -1314,7 +1382,7 @@ class OttSyncService
 
         $unescaped = preg_replace_callback(
             '~\\\\x([0-9a-fA-F]{2})~',
-            static fn (array $m): string => chr(hexdec($m[1])),
+            static fn(array $m): string => chr(hexdec($m[1])),
             $candidate
         );
 
@@ -1346,10 +1414,10 @@ class OttSyncService
             return null;
         }
 
-        $length   = strlen($input);
-        $depth    = 0;
+        $length = strlen($input);
+        $depth = 0;
         $inString = false;
-        $escaped  = false;
+        $escaped = false;
 
         for ($i = $start; $i < $length; $i++) {
             $ch = $input[$i];
@@ -1410,8 +1478,8 @@ class OttSyncService
                 $posterUrl = $this->findPosterUrlInNode($value);
                 if (!isset($indexed[$candidateId]) || ($indexed[$candidateId]['poster_url'] === null && $posterUrl !== null)) {
                     $indexed[$candidateId] = [
-                        'id'         => $candidateId,
-                        'title'      => trim($title),
+                        'id' => $candidateId,
+                        'title' => trim($title),
                         'poster_url' => $posterUrl,
                     ];
                 }
@@ -1482,7 +1550,7 @@ class OttSyncService
             return [];
         }
 
-        $items   = $decoded['results'] ?? $decoded['titles'] ?? $decoded['items'] ?? (array_is_list($decoded) ? $decoded : []);
+        $items = $decoded['results'] ?? $decoded['titles'] ?? $decoded['items'] ?? (array_is_list($decoded) ? $decoded : []);
         $results = [];
 
         foreach ($items as $item) {
@@ -1490,7 +1558,7 @@ class OttSyncService
                 continue;
             }
 
-            $id    = (string) ($item['id'] ?? $item['netflix_id'] ?? $item['objectId'] ?? '');
+            $id = (string) ($item['id'] ?? $item['netflix_id'] ?? $item['objectId'] ?? '');
             $title = trim((string) ($item['title'] ?? $item['name'] ?? ''));
 
             if ($id === '' || $title === '') {
@@ -1503,8 +1571,8 @@ class OttSyncService
             }
 
             $results[$id] = [
-                'id'         => $id,
-                'title'      => $title,
+                'id' => $id,
+                'title' => $title,
                 'poster_url' => is_string($poster) && $poster !== '' ? $poster : null,
             ];
         }
@@ -1520,27 +1588,27 @@ class OttSyncService
         $ch = curl_init();
 
         $options = [
-            CURLOPT_URL            => $url,
+            CURLOPT_URL => $url,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_MAXREDIRS      => 3,
-            CURLOPT_ENCODING       => '',
+            CURLOPT_MAXREDIRS => 3,
+            CURLOPT_ENCODING => '',
             CURLOPT_CONNECTTIMEOUT => 5,
-            CURLOPT_TIMEOUT        => 10,
-            CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-            CURLOPT_HTTPHEADER     => $headers,
+            CURLOPT_TIMEOUT => 10,
+            CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            CURLOPT_HTTPHEADER => $headers,
         ];
 
         if ($postBody !== null) {
-            $options[CURLOPT_POST]       = true;
+            $options[CURLOPT_POST] = true;
             $options[CURLOPT_POSTFIELDS] = $postBody;
         }
 
         curl_setopt_array($ch, $options);
 
-        $body     = curl_exec($ch);
+        $body = curl_exec($ch);
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $curlErr  = curl_errno($ch);
+        $curlErr = curl_errno($ch);
         curl_close($ch);
 
         if ($curlErr !== 0 || $httpCode < 200 || $httpCode >= 300 || !is_string($body) || $body === '') {
@@ -1677,7 +1745,8 @@ class OttSyncService
                         return $formatted;
                     }
                 }
-            } catch (\Throwable $e) {}
+            } catch (\Throwable $e) {
+            }
         }
 
         try {
@@ -1693,7 +1762,8 @@ class OttSyncService
                     }
                 }
             }
-        } catch (\Throwable $e) {}
+        } catch (\Throwable $e) {
+        }
 
         return '';
     }
@@ -1817,37 +1887,37 @@ class OttSyncService
             $uniqueId = 'ott_netflix_' . ($netflixId ?: substr(md5($title), 0, 10));
 
             $item = [
-                'id'                    => $uniqueId,
-                'netflix_id'            => $netflixId,
-                'unique_id'             => $uniqueId,
-                'url'                   => $titleUrl,
-                'title_url'             => $titleUrl,
-                'watch_url'             => $watchUrl,
-                'web_url'               => $titleUrl,
-                'app_url'               => $appUrl,
-                'title'                 => $title,
-                'name'                  => $title,
-                'original_title'        => (string) ($entry['originalTitle'] ?? $title),
-                'type'                  => $mediaType,
-                'media_type'            => $mediaType,
-                'year'                  => $year,
-                'release_year'          => $year,
-                'poster'                => $poster,
-                'poster_url'            => $poster,
-                'backdrop_url'          => $poster,
-                'platform'              => 'netflix',
-                'provider'              => 'netflix',
-                'overview'              => $overview,
-                'synopsis'              => $overview,
-                'description'           => $overview,
-                'status'                => 'remote_catalog',
-                'source'                => 'netflix_internal',
-                'available'             => false,
-                'is_ott'                => true,
-                'is_downloaded'         => false,
+                'id' => $uniqueId,
+                'netflix_id' => $netflixId,
+                'unique_id' => $uniqueId,
+                'url' => $titleUrl,
+                'title_url' => $titleUrl,
+                'watch_url' => $watchUrl,
+                'web_url' => $titleUrl,
+                'app_url' => $appUrl,
+                'title' => $title,
+                'name' => $title,
+                'original_title' => (string) ($entry['originalTitle'] ?? $title),
+                'type' => $mediaType,
+                'media_type' => $mediaType,
+                'year' => $year,
+                'release_year' => $year,
+                'poster' => $poster,
+                'poster_url' => $poster,
+                'backdrop_url' => $poster,
+                'platform' => 'netflix',
+                'provider' => 'netflix',
+                'overview' => $overview,
+                'synopsis' => $overview,
+                'description' => $overview,
+                'status' => 'remote_catalog',
+                'source' => 'netflix_internal',
+                'available' => false,
+                'is_ott' => true,
+                'is_downloaded' => false,
                 'is_already_downloaded' => false,
-                'is_available_locally'  => false,
-                'localFilePath'         => null,
+                'is_available_locally' => false,
+                'localFilePath' => null,
             ];
 
             self::crossReferenceAvailability($item);
@@ -1869,18 +1939,18 @@ class OttSyncService
         $webUrl = null;
 
         $platformDomains = [
-            'netflix'      => ['netflix.com'],
-            'disney_plus'  => ['disneyplus.com'],
-            'disney'       => ['disneyplus.com'],
+            'netflix' => ['netflix.com'],
+            'disney_plus' => ['disneyplus.com'],
+            'disney' => ['disneyplus.com'],
             'amazon_prime' => ['primevideo.com', 'amazon.com'],
-            'hbo_max'      => ['hbomax.com', 'max.com'],
-            'apple_tv'     => ['tv.apple.com', 'apple.com'],
-            'paramount'    => ['paramountplus.com'],
-            'crunchyroll'  => ['crunchyroll.com'],
-            'vix'          => ['vix.com'],
-            'star_plus'    => ['starplus.com'],
-            'claro_video'  => ['clarovideo.com'],
-            'mubi'         => ['mubi.com'],
+            'hbo_max' => ['hbomax.com', 'max.com'],
+            'apple_tv' => ['tv.apple.com', 'apple.com'],
+            'paramount' => ['paramountplus.com'],
+            'crunchyroll' => ['crunchyroll.com'],
+            'vix' => ['vix.com'],
+            'star_plus' => ['starplus.com'],
+            'claro_video' => ['clarovideo.com'],
+            'mubi' => ['mubi.com'],
         ];
         $expectedDomains = $platformDomains[$norm] ?? [];
 
@@ -1979,8 +2049,8 @@ class OttSyncService
         }
 
         return [
-            'web_url'    => $webUrl,
-            'app_url'    => $appUrl,
+            'web_url' => $webUrl,
+            'app_url' => $appUrl,
             'netflix_id' => $netflixId,
         ];
     }
@@ -1994,10 +2064,12 @@ class OttSyncService
 
         if (!empty($preferredWebUrl) && str_starts_with($preferredWebUrl, 'http')) {
             $links = self::extractOfferUrlsFromNode([
-                'offers' => [[
-                    'standardWebURL' => $preferredWebUrl,
-                    'package' => ['shortName' => self::resolvePlatformPackageKey($norm)],
-                ]]
+                'offers' => [
+                    [
+                        'standardWebURL' => $preferredWebUrl,
+                        'package' => ['shortName' => self::resolvePlatformPackageKey($norm)],
+                    ]
+                ]
             ], $norm, $title, true);
             if (!empty($preferredAppUrl)) {
                 $links['app_url'] = $preferredAppUrl;
@@ -2011,7 +2083,8 @@ class OttSyncService
             if (is_array($cached) && !empty($cached['web_url'])) {
                 return $cached;
             }
-        } catch (\Throwable $e) {}
+        } catch (\Throwable $e) {
+        }
 
         $pkg = self::resolvePlatformPackageKey($norm);
         $country = self::resolveCountryForPlatform($norm);
@@ -2022,7 +2095,7 @@ class OttSyncService
             $resp = Http::timeout(6)
                 ->withHeaders([
                     'Content-Type' => 'application/json',
-                    'User-Agent'   => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 ])
                 ->post('https://apis.justwatch.com/graphql', [
                     'query' => $gql,
@@ -2041,7 +2114,8 @@ class OttSyncService
                 $bestNode = null;
                 foreach ($edges as $edge) {
                     $node = $edge['node'] ?? null;
-                    if (!$node) continue;
+                    if (!$node)
+                        continue;
                     $ct = self::removeDiacritics((string) ($node['content']['title'] ?? ''));
                     $co = self::removeDiacritics((string) ($node['content']['originalTitle'] ?? ''));
                     if ($ct === $targetNorm || $co === $targetNorm) {
@@ -2069,7 +2143,8 @@ class OttSyncService
 
         try {
             Cache::put($cacheKey, $resolved, 21600);
-        } catch (\Throwable $e) {}
+        } catch (\Throwable $e) {
+        }
 
         return $resolved;
     }
@@ -2093,15 +2168,15 @@ class OttSyncService
             $resp = Http::timeout(8)
                 ->withHeaders([
                     'Content-Type' => 'application/json',
-                    'User-Agent'   => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                 ])
                 ->post('https://apis.justwatch.com/graphql', [
-                    'query'     => $gql,
+                    'query' => $gql,
                     'variables' => [
-                        'country'      => $country,
+                        'country' => $country,
                         'searchFilter' => [
                             'searchQuery' => $cleanQ,
-                            'packages'    => [$pkg],
+                            'packages' => [$pkg],
                         ],
                     ],
                 ]);
@@ -2110,15 +2185,15 @@ class OttSyncService
                 $resp = Http::timeout(8)
                     ->withHeaders([
                         'Content-Type' => 'application/json',
-                        'User-Agent'   => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                        'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                     ])
                     ->post('https://apis.justwatch.com/graphql', [
-                        'query'     => $gql,
+                        'query' => $gql,
                         'variables' => [
-                            'country'      => 'US',
+                            'country' => 'US',
                             'searchFilter' => [
                                 'searchQuery' => $cleanQ,
-                                'packages'    => [$pkg],
+                                'packages' => [$pkg],
                             ],
                         ],
                     ]);
@@ -2129,25 +2204,28 @@ class OttSyncService
                 if (is_array($edges)) {
                     foreach ($edges as $edge) {
                         $node = $edge['node'] ?? null;
-                        if (!$node) continue;
+                        if (!$node)
+                            continue;
 
                         $content = $node['content'] ?? [];
-                        $title = trim((string)($content['title'] ?? ''));
-                        if ($title === '') continue;
+                        $title = trim((string) ($content['title'] ?? ''));
+                        if ($title === '')
+                            continue;
 
-                        $origTitle = (string)($content['originalTitle'] ?? $title);
-                        $objectId = (string)($node['objectId'] ?? $node['id'] ?? uniqid());
-                        $objType = strtolower((string)($node['objectType'] ?? 'movie'));
+                        $origTitle = (string) ($content['originalTitle'] ?? $title);
+                        $objectId = (string) ($node['objectId'] ?? $node['id'] ?? uniqid());
+                        $objType = strtolower((string) ($node['objectType'] ?? 'movie'));
                         $mediaType = str_contains($objType, 'show') || str_contains($objType, 'series') || $objType === 'tv' ? 'series' : 'movie';
-                        $year = (int)($content['originalReleaseYear'] ?? date('Y'));
-                        $desc = (string)($content['shortDescription'] ?? '');
+                        $year = (int) ($content['originalReleaseYear'] ?? date('Y'));
+                        $desc = (string) ($content['shortDescription'] ?? '');
 
                         // Filtrar por relevancia
                         $cleanQNorm = self::removeDiacritics($cleanQ);
                         $stopWords = ['el', 'la', 'los', 'las', 'de', 'del', 'en', 'y', 'a', 'que', 'nos', 'un', 'una', 'por', 'con', 'para', 'se', 'al', 'lo', 'como', 'mas', 'pero', 'sus', 'le', 'ya', 'o', 'este', 'si', 'porque', 'esta', 'the', 'of', 'and', 'in', 'on', 'at', 'to', 'for'];
                         $allTokens = array_values(array_filter(preg_split('/\s+/u', $cleanQNorm), fn($t) => mb_strlen($t) >= 2));
                         $sigTokens = array_values(array_filter($allTokens, fn($t) => mb_strlen($t) >= 3 && !in_array($t, $stopWords, true)));
-                        if (empty($sigTokens)) $sigTokens = $allTokens;
+                        if (empty($sigTokens))
+                            $sigTokens = $allTokens;
                         if (!empty($sigTokens)) {
                             $tNorm = self::removeDiacritics($title);
                             $origNorm = self::removeDiacritics($origTitle);
@@ -2155,15 +2233,17 @@ class OttSyncService
                             if (!$matchesQuery) {
                                 $matchedCount = 0;
                                 foreach ($sigTokens as $token) {
-                                    if (str_contains($tNorm, $token) || str_contains($origNorm, $token)) $matchedCount++;
+                                    if (str_contains($tNorm, $token) || str_contains($origNorm, $token))
+                                        $matchedCount++;
                                 }
                                 $required = count($sigTokens) <= 2 ? count($sigTokens) : max(2, count($sigTokens) - 1);
                                 $matchesQuery = ($matchedCount >= $required);
                             }
-                            if (!$matchesQuery) continue;
+                            if (!$matchesQuery)
+                                continue;
                         }
 
-                        $posterUrl = (string)($content['posterUrl'] ?? '');
+                        $posterUrl = (string) ($content['posterUrl'] ?? '');
                         $poster = '';
                         if ($posterUrl !== '') {
                             $poster = 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $posterUrl);
@@ -2171,28 +2251,28 @@ class OttSyncService
 
                         $offerLinks = self::extractOfferUrlsFromNode($node, $normPlatform, $title, false);
                         $item = [
-                            'id'             => 'ott_' . $normPlatform . '_' . $objectId,
-                            'netflix_id'     => $offerLinks['netflix_id'] ?? null,
-                            'url'            => $offerLinks['web_url'],
-                            'title_url'      => $offerLinks['web_url'],
-                            'web_url'        => $offerLinks['web_url'],
-                            'app_url'        => $offerLinks['app_url'],
-                            'unique_id'      => 'ott_' . $normPlatform . '_' . $objectId,
-                            'title'          => $title,
+                            'id' => 'ott_' . $normPlatform . '_' . $objectId,
+                            'netflix_id' => $offerLinks['netflix_id'] ?? null,
+                            'url' => $offerLinks['web_url'],
+                            'title_url' => $offerLinks['web_url'],
+                            'web_url' => $offerLinks['web_url'],
+                            'app_url' => $offerLinks['app_url'],
+                            'unique_id' => 'ott_' . $normPlatform . '_' . $objectId,
+                            'title' => $title,
                             'original_title' => $origTitle,
-                            'type'           => $mediaType,
-                            'media_type'     => $mediaType,
-                            'year'           => $year,
-                            'poster'         => $poster,
-                            'poster_url'     => $poster,
-                            'platform'       => $normPlatform,
-                            'provider'       => $normPlatform,
-                            'overview'       => $desc,
-                            'synopsis'       => $desc,
-                            'description'    => $desc,
-                            'status'         => 'remote_catalog',
-                            'available'      => false,
-                            'localFilePath'  => null,
+                            'type' => $mediaType,
+                            'media_type' => $mediaType,
+                            'year' => $year,
+                            'poster' => $poster,
+                            'poster_url' => $poster,
+                            'platform' => $normPlatform,
+                            'provider' => $normPlatform,
+                            'overview' => $desc,
+                            'synopsis' => $desc,
+                            'description' => $desc,
+                            'status' => 'remote_catalog',
+                            'available' => false,
+                            'localFilePath' => null,
                         ];
 
                         self::crossReferenceAvailability($item);
@@ -2219,8 +2299,8 @@ class OttSyncService
             $accessTokenResponse = self::getAccessTokenFromRefresh(
                 'https://accounts.netflix.com/oauth/token',
                 [
-                    'grant_type'    => 'refresh_token',
-                    'client_id'     => $clientId ?? '',
+                    'grant_type' => 'refresh_token',
+                    'client_id' => $clientId ?? '',
                     'refresh_token' => $refreshToken ?? '',
                 ]
             );
@@ -2234,16 +2314,16 @@ class OttSyncService
 
             $ch = curl_init();
             curl_setopt_array($ch, [
-                CURLOPT_URL            => $searchUrl,
+                CURLOPT_URL => $searchUrl,
                 CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_POST           => true,
-                CURLOPT_POSTFIELDS     => http_build_query(['query' => trim((string) $query)]),
-                CURLOPT_HTTPHEADER     => [
+                CURLOPT_POST => true,
+                CURLOPT_POSTFIELDS => http_build_query(['query' => trim((string) $query)]),
+                CURLOPT_HTTPHEADER => [
                     'Authorization: Bearer ' . ($accessTokenResponse['access_token'] ?? ''),
                     'Content-Type: application/x-www-form-urlencoded',
                     'Accept: application/json',
                 ],
-                CURLOPT_TIMEOUT        => 15,
+                CURLOPT_TIMEOUT => 15,
             ]);
 
             $execResult = curl_exec($ch);
@@ -2287,15 +2367,15 @@ class OttSyncService
         try {
             $ch = curl_init();
             curl_setopt_array($ch, [
-                CURLOPT_URL            => $tokenUrl . '/v1',
+                CURLOPT_URL => $tokenUrl . '/v1',
                 CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_POST           => true,
-                CURLOPT_POSTFIELDS     => http_build_query($params),
-                CURLOPT_HTTPHEADER     => [
+                CURLOPT_POST => true,
+                CURLOPT_POSTFIELDS => http_build_query($params),
+                CURLOPT_HTTPHEADER => [
                     'Content-Type' => 'application/x-www-form-urlencoded',
                 ],
                 CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_TIMEOUT        => 15,
+                CURLOPT_TIMEOUT => 15,
             ]);
 
             $execResult = curl_exec($ch);
@@ -2337,17 +2417,18 @@ class OttSyncService
     {
         $normalized = [];
         foreach ($rawItems as $item) {
-            if (!is_array($item)) continue;
+            if (!is_array($item))
+                continue;
             $title = $item['title'] ?? ($item['name'] ?? 'Título Desconocido');
             $slugTitle = Str::slug($title);
 
             $posterUrl = $item['poster_url']
                 ?? ($item['poster']
-                ?? ($item['poster_path']
-                ?? ($item['boxart']['url']
-                ?? ($item['boxart']
-                ?? ($item['image']
-                ?? "/storage/media/netflix/{$slugTitle}.jpg")))));
+                    ?? ($item['poster_path']
+                        ?? ($item['boxart']['url']
+                            ?? ($item['boxart']
+                                ?? ($item['image']
+                                    ?? "/storage/media/netflix/{$slugTitle}.jpg")))));
 
             $type = $item['type'] ?? ($item['media_type'] ?? 'Película');
             $type = in_array(strtolower($type), ['series', 'show', 'tv', 'serie']) ? 'Serie' : 'Película';
@@ -2355,28 +2436,28 @@ class OttSyncService
             $localPath = $item['local_file_path'] ?? ("/storage/media/netflix/{$slugTitle}.mp4");
 
             $normalized[] = [
-                'id'                => (string) ($item['id'] ?? ($item['titleId'] ?? uniqid('nflx_'))),
-                'unique_id'         => (string) ($item['id'] ?? ($item['titleId'] ?? uniqid('nflx_'))),
-                'title'             => $title,
-                'original_title'    => $item['original_title'] ?? $title,
-                'year'              => $year,
-                'type'              => $type,
-                'media_type'        => self::normalizeMediaType($type, $name),
-                'poster'            => $posterUrl,
-                'poster_url'        => $posterUrl,
-                'poster_path'       => $posterUrl,
-                'platform'          => 'NETFLIX',
-                'provider'          => 'netflix',
-                'quality'           => $item['quality_available'] ?? '4K HDR',
+                'id' => (string) ($item['id'] ?? ($item['titleId'] ?? uniqid('nflx_'))),
+                'unique_id' => (string) ($item['id'] ?? ($item['titleId'] ?? uniqid('nflx_'))),
+                'title' => $title,
+                'original_title' => $item['original_title'] ?? $title,
+                'year' => $year,
+                'type' => $type,
+                'media_type' => self::normalizeMediaType($type, $name),
+                'poster' => $posterUrl,
+                'poster_url' => $posterUrl,
+                'poster_path' => $posterUrl,
+                'platform' => 'NETFLIX',
+                'provider' => 'netflix',
+                'quality' => $item['quality_available'] ?? '4K HDR',
                 'quality_available' => $item['quality_available'] ?? '4K HDR',
-                'overview'          => $item['overview'] ?? ($item['synopsis'] ?? ''),
-                'synopsis'          => $item['synopsis'] ?? ($item['overview'] ?? ''),
-                'localFilePath'     => $localPath,
-                'filePath'          => $localPath,
-                'local_file_path'   => $localPath,
-                'file_path'         => $localPath,
-                'status'            => 'Available',
-                'available'         => true,
+                'overview' => $item['overview'] ?? ($item['synopsis'] ?? ''),
+                'synopsis' => $item['synopsis'] ?? ($item['overview'] ?? ''),
+                'localFilePath' => $localPath,
+                'filePath' => $localPath,
+                'local_file_path' => $localPath,
+                'file_path' => $localPath,
+                'status' => 'Available',
+                'available' => true,
             ];
         }
         return $normalized;
@@ -2407,7 +2488,7 @@ class OttSyncService
             if (!$isAll) {
                 $qb->where(function ($q) use ($canonical, $provider, $norm) {
                     $q->where('provider', $canonical)
-                      ->orWhere('provider', $provider);
+                        ->orWhere('provider', $provider);
                     if ($norm) {
                         $q->orWhere('provider', $norm);
                     }
@@ -2415,10 +2496,10 @@ class OttSyncService
             }
 
             $titles = $qb->where(function ($q) use ($cleanQ) {
-                    $q->where('name', 'like', "%{$cleanQ}%")
-                      ->orWhere('sort_title', 'like', "%{$cleanQ}%")
-                      ->orWhere('slug', 'like', "%" . Str::slug($cleanQ) . "%");
-                })
+                $q->where('name', 'like', "%{$cleanQ}%")
+                    ->orWhere('sort_title', 'like', "%{$cleanQ}%")
+                    ->orWhere('slug', 'like', "%" . Str::slug($cleanQ) . "%");
+            })
                 ->orderByRaw("CASE 
                     WHEN name LIKE ? THEN 1 
                     WHEN name LIKE ? THEN 2 
@@ -2437,36 +2518,36 @@ class OttSyncService
                     $streamPath = $t->stream_path ?: "/storage/media/{$itemProvider}/{$slugTitle}.mp4";
 
                     $res = [
-                        'id'                    => (string) $t->id,
-                        'unique_id'             => 'db_' . $t->id,
-                        'title'                 => $t->name,
-                        'name'                  => $t->name,
-                        'original_title'        => $t->sort_title ?: $t->name,
-                        'type'                  => $mediaType,
-                        'media_type'            => $mediaType,
-                        'year'                  => (int) ($t->release_year ?? date('Y')),
-                        'release_year'          => (int) ($t->release_year ?? date('Y')),
-                        'genre'                 => $t->genre ?? ($mediaType === 'series' ? 'Serie Original' : 'Largometraje'),
-                        'poster'                => $posterUrl,
-                        'poster_url'            => $posterUrl,
-                        'poster_path'           => $posterUrl,
-                        'platform'              => $itemProvider,
-                        'provider'              => $itemProvider,
-                        'quality'               => '4K HDR',
-                        'quality_available'     => '4K HDR',
-                        'overview'              => $t->description ?? '',
-                        'synopsis'              => $t->description ?? '',
-                        'description'           => $t->description ?? '',
-                        'localFilePath'         => $streamPath,
-                        'filePath'              => $streamPath,
-                        'local_file_path'       => $streamPath,
-                        'file_path'             => $streamPath,
-                        'status'                => 'Available',
-                        'source'                => 'local_catalog',
-                        'available'             => true,
+                        'id' => (string) $t->id,
+                        'unique_id' => 'db_' . $t->id,
+                        'title' => $t->name,
+                        'name' => $t->name,
+                        'original_title' => $t->sort_title ?: $t->name,
+                        'type' => $mediaType,
+                        'media_type' => $mediaType,
+                        'year' => (int) ($t->release_year ?? date('Y')),
+                        'release_year' => (int) ($t->release_year ?? date('Y')),
+                        'genre' => $t->genre ?? ($mediaType === 'series' ? 'Serie Original' : 'Largometraje'),
+                        'poster' => $posterUrl,
+                        'poster_url' => $posterUrl,
+                        'poster_path' => $posterUrl,
+                        'platform' => $itemProvider,
+                        'provider' => $itemProvider,
+                        'quality' => '4K HDR',
+                        'quality_available' => '4K HDR',
+                        'overview' => $t->description ?? '',
+                        'synopsis' => $t->description ?? '',
+                        'description' => $t->description ?? '',
+                        'localFilePath' => $streamPath,
+                        'filePath' => $streamPath,
+                        'local_file_path' => $streamPath,
+                        'file_path' => $streamPath,
+                        'status' => 'Available',
+                        'source' => 'local_catalog',
+                        'available' => true,
                         'is_already_downloaded' => true,
-                        'is_downloading'        => false,
-                        'is_in_queue'           => false,
+                        'is_downloading' => false,
+                        'is_in_queue' => false,
                     ];
                     try {
                         self::crossReferenceAvailability($res);
@@ -2494,12 +2575,12 @@ class OttSyncService
             $apiKey = $settings['api_key'] ?? '';
 
             $resp = Http::timeout(6)->get("{$serverUrl}/emby/Items", [
-                'api_key'          => $apiKey,
-                'SearchTerm'       => $query,
-                'Recursive'        => 'true',
+                'api_key' => $apiKey,
+                'SearchTerm' => $query,
+                'Recursive' => 'true',
                 'IncludeItemTypes' => 'Movie,Series',
-                'Fields'           => 'Overview,Genres,PrimaryImageAspectRatio,ProductionYear,Path',
-                'Limit'            => 20,
+                'Fields' => 'Overview,Genres,PrimaryImageAspectRatio,ProductionYear,Path',
+                'Limit' => 20,
             ]);
 
             if (!$resp->successful()) {
@@ -2515,7 +2596,8 @@ class OttSyncService
             $mapped = [];
             foreach ($items as $item) {
                 $id = $item['Id'] ?? null;
-                if (!$id) continue;
+                if (!$id)
+                    continue;
 
                 $name = $item['Name'] ?? 'Título';
                 $type = ($item['Type'] ?? 'Movie') === 'Series' ? 'Serie' : 'Película';
@@ -2527,28 +2609,28 @@ class OttSyncService
                 $streamUrl = "{$serverUrl}/emby/Videos/{$id}/stream?static=true&MediaSourceId={$id}&DeviceId=flixhn-web-client&api_key={$apiKey}";
 
                 $res = [
-                    'id'                => (string) $id,
-                    'unique_id'         => 'emby_' . $id,
-                    'title'             => $name,
-                    'original_title'    => $name,
-                    'type'              => $type,
-                    'media_type'        => self::normalizeMediaType($type, $name),
-                    'year'              => $year,
-                    'poster'            => $posterUrl,
-                    'poster_url'        => $posterUrl,
-                    'poster_path'       => $posterUrl,
-                    'platform'          => strtoupper($provider),
-                    'provider'          => $provider,
-                    'quality'           => '4K HDR',
+                    'id' => (string) $id,
+                    'unique_id' => 'emby_' . $id,
+                    'title' => $name,
+                    'original_title' => $name,
+                    'type' => $type,
+                    'media_type' => self::normalizeMediaType($type, $name),
+                    'year' => $year,
+                    'poster' => $posterUrl,
+                    'poster_url' => $posterUrl,
+                    'poster_path' => $posterUrl,
+                    'platform' => strtoupper($provider),
+                    'provider' => $provider,
+                    'quality' => '4K HDR',
                     'quality_available' => '4K HDR',
-                    'overview'          => $overview,
-                    'synopsis'          => $overview,
-                    'localFilePath'     => $streamUrl,
-                    'filePath'          => $streamUrl,
-                    'local_file_path'   => $streamUrl,
-                    'file_path'         => $streamUrl,
-                    'status'            => 'Available',
-                    'available'         => true,
+                    'overview' => $overview,
+                    'synopsis' => $overview,
+                    'localFilePath' => $streamUrl,
+                    'filePath' => $streamUrl,
+                    'local_file_path' => $streamUrl,
+                    'file_path' => $streamUrl,
+                    'status' => 'Available',
+                    'available' => true,
                 ];
 
                 self::crossReferenceAvailability($res);
@@ -2812,7 +2894,8 @@ class OttSyncService
             if (!empty($cached) && is_array($cached)) {
                 return $cached;
             }
-        } catch (\Throwable $e) {}
+        } catch (\Throwable $e) {
+        }
 
         try {
             $connected = self::getActiveConnectedPlatforms();
@@ -2842,13 +2925,13 @@ class OttSyncService
                     $resp = Http::timeout(3)
                         ->withHeaders([
                             'Content-Type' => 'application/json',
-                            'User-Agent'   => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                            'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
                         ])
                         ->post('https://apis.justwatch.com/graphql', [
-                            'query'     => $gql,
+                            'query' => $gql,
                             'variables' => [
                                 'country' => $country,
-                                'filter'  => [
+                                'filter' => [
                                     'packages' => [$pkg],
                                 ],
                             ],
@@ -2863,12 +2946,13 @@ class OttSyncService
                         foreach ($edges as $edge) {
                             $node = $edge['node'] ?? [];
                             $content = $node['content'] ?? [];
-                            $title = trim((string)($content['title'] ?? ''));
-                            if ($title === '') continue;
+                            $title = trim((string) ($content['title'] ?? ''));
+                            if ($title === '')
+                                continue;
 
-                            $origTitle = (string)($content['originalTitle'] ?? $title);
-                            $objectId = (string)($node['objectId'] ?? $node['id'] ?? uniqid());
-                            $objType = strtolower((string)($node['objectType'] ?? 'movie'));
+                            $origTitle = (string) ($content['originalTitle'] ?? $title);
+                            $objectId = (string) ($node['objectId'] ?? $node['id'] ?? uniqid());
+                            $objType = strtolower((string) ($node['objectType'] ?? 'movie'));
                             $isSeries = str_contains($objType, 'show') || str_contains($objType, 'series') || $objType === 'tv';
                             $mediaType = $isSeries ? 'series' : 'movie';
 
@@ -2879,10 +2963,10 @@ class OttSyncService
                                 }
                             }
 
-                            $year = (int)($content['originalReleaseYear'] ?? date('Y'));
-                            $desc = (string)($content['shortDescription'] ?? '');
+                            $year = (int) ($content['originalReleaseYear'] ?? date('Y'));
+                            $desc = (string) ($content['shortDescription'] ?? '');
 
-                            $posterUrl = (string)($content['posterUrl'] ?? '');
+                            $posterUrl = (string) ($content['posterUrl'] ?? '');
                             $poster = '';
                             if ($posterUrl !== '') {
                                 $poster = 'https://images.justwatch.com' . str_replace(['{profile}', '.{format}'], ['s592', '.jpg'], $posterUrl);
@@ -2890,34 +2974,35 @@ class OttSyncService
 
                             $offerLinks = self::extractOfferUrlsFromNode($node, $norm, $title, false);
                             $item = [
-                                'id'             => 'ott_' . $norm . '_' . $objectId,
-                                'netflix_id'     => $offerLinks['netflix_id'] ?? null,
-                                'url'            => $offerLinks['web_url'],
-                                'title_url'      => $offerLinks['web_url'],
-                                'web_url'        => $offerLinks['web_url'],
-                                'app_url'        => $offerLinks['app_url'],
-                                'unique_id'      => 'ott_' . $norm . '_' . $objectId,
-                                'external_id'    => $objectId,
-                                'title'          => $title,
+                                'id' => 'ott_' . $norm . '_' . $objectId,
+                                'netflix_id' => $offerLinks['netflix_id'] ?? null,
+                                'url' => $offerLinks['web_url'],
+                                'title_url' => $offerLinks['web_url'],
+                                'web_url' => $offerLinks['web_url'],
+                                'app_url' => $offerLinks['app_url'],
+                                'unique_id' => 'ott_' . $norm . '_' . $objectId,
+                                'external_id' => $objectId,
+                                'title' => $title,
                                 'original_title' => $origTitle,
-                                'type'           => $mediaType,
-                                'media_type'     => $mediaType,
-                                'year'           => $year,
-                                'poster'         => $poster,
-                                'poster_url'     => $poster,
-                                'platform'       => $norm,
-                                'provider'       => $norm,
-                                'overview'       => $desc,
-                                'synopsis'       => $desc,
-                                'description'    => $desc,
-                                'status'         => 'remote_catalog',
-                                'available'      => false,
-                                'localFilePath'  => null,
+                                'type' => $mediaType,
+                                'media_type' => $mediaType,
+                                'year' => $year,
+                                'poster' => $poster,
+                                'poster_url' => $poster,
+                                'platform' => $norm,
+                                'provider' => $norm,
+                                'overview' => $desc,
+                                'synopsis' => $desc,
+                                'description' => $desc,
+                                'status' => 'remote_catalog',
+                                'available' => false,
+                                'localFilePath' => null,
                             ];
 
                             try {
                                 self::crossReferenceAvailability($item);
-                            } catch (\Throwable $e) {}
+                            } catch (\Throwable $e) {
+                            }
 
                             $results[] = $item;
                         }
@@ -2930,7 +3015,8 @@ class OttSyncService
             if (!empty($results)) {
                 try {
                     Cache::put($cacheKey, $results, 600);
-                } catch (\Throwable $e) {}
+                } catch (\Throwable $e) {
+                }
             }
 
             return $results;
@@ -2952,7 +3038,8 @@ class OttSyncService
 
     public function findCatalogSampleByTitle(?string $title): ?array
     {
-        if (empty($title)) return null;
+        if (empty($title))
+            return null;
         $items = self::searchReal($title, 'netflix');
         return !empty($items) ? $items[0] : null;
     }
@@ -3004,7 +3091,7 @@ class OttSyncService
         $seenProviders = [];
 
         foreach (self::$platforms_config as $providerId => $config) {
-                        $dbProvKey = self::toDbProviderKey($providerId);
+            $dbProvKey = self::toDbProviderKey($providerId);
             if (isset($seenProviders[$dbProvKey])) {
                 continue;
             }
@@ -3029,7 +3116,8 @@ class OttSyncService
                         $acc->last_sync_at = now();
                         $acc->save();
                     }
-                } catch (\Throwable $e) {}
+                } catch (\Throwable $e) {
+                }
             }
 
             // Estado real: connected solo si existe cuenta conectada en BD o sesión activa válida
@@ -3466,8 +3554,10 @@ class OttSyncService
             ->orWhere('title', (string) $taskId)
             ->get();
         foreach ($foundOtt as $ot) {
-            if (!empty($ot->title)) $titlesToDelete[] = $ot->title;
-            if (!empty($ot->file_path)) $filesToDelete[] = $ot->file_path;
+            if (!empty($ot->title))
+                $titlesToDelete[] = $ot->title;
+            if (!empty($ot->file_path))
+                $filesToDelete[] = $ot->file_path;
             $ot->delete();
         }
 
@@ -3476,8 +3566,10 @@ class OttSyncService
             ->orWhere('title', (string) $taskId)
             ->get();
         foreach ($foundIngest as $it) {
-            if (!empty($it->title)) $titlesToDelete[] = $it->title;
-            if (!empty($it->output_file)) $filesToDelete[] = $it->output_file;
+            if (!empty($it->title))
+                $titlesToDelete[] = $it->title;
+            if (!empty($it->output_file))
+                $filesToDelete[] = $it->output_file;
             $it->delete();
         }
 
@@ -3492,7 +3584,8 @@ class OttSyncService
                 if (Schema::hasTable('ott_contents')) {
                     DB::table('ott_contents')->where('title', $tName)->delete();
                 }
-            } catch (\Throwable $e) {}
+            } catch (\Throwable $e) {
+            }
         }
 
         foreach ($filesToDelete as $fPath) {
@@ -3522,7 +3615,8 @@ class OttSyncService
                     ->whereIn('download_status', ['completed', 'failed'])
                     ->delete();
             }
-        } catch (\Throwable $e) {}
+        } catch (\Throwable $e) {
+        }
 
         Cache::forget('ott_tasks_overview');
         Cache::forget('ott_downloading_tasks');
@@ -3541,7 +3635,8 @@ class OttSyncService
         $titleId = null;
 
         $checkDiskFile = function (?string $path): bool {
-            if (empty($path)) return false;
+            if (empty($path))
+                return false;
             try {
                 $res = \App\Jobs\ProcessMediaIngestJob::resolveDiskPath($path);
                 return $res && file_exists($res) && !is_dir($res) && @filesize($res) > 102400;
@@ -3633,7 +3728,8 @@ class OttSyncService
                     if ($ingestTask) {
                         if ($ingestTask->status === 'completed' || $ingestTask->progress >= 100) {
                             $isDownloaded = $checkDiskFile($ingestTask->output_file);
-                            if (!$titleId) $titleId = $ingestTask->title_id;
+                            if (!$titleId)
+                                $titleId = $ingestTask->title_id;
                             $item['localFilePath'] = $ingestTask->output_file;
                             $item['filePath'] = $ingestTask->output_file;
                             $item['file_path'] = $ingestTask->output_file;
@@ -3720,10 +3816,12 @@ class OttSyncService
                             $item['filePath'] = $resolvedPath;
                             $item['file_path'] = $resolvedPath;
                         }
-                    } elseif (in_array($dlJob->status, [
-                        \App\Models\DownloadJob::STATUS_DOWNLOADING,
-                        \App\Models\DownloadJob::STATUS_PROCESSING,
-                    ], true)) {
+                    } elseif (
+                        in_array($dlJob->status, [
+                            \App\Models\DownloadJob::STATUS_DOWNLOADING,
+                            \App\Models\DownloadJob::STATUS_PROCESSING,
+                        ], true)
+                    ) {
                         $isDownloading = true;
                         $isInQueue = true;
                     } elseif ($dlJob->status === \App\Models\DownloadJob::STATUS_QUEUED) {
@@ -3763,7 +3861,13 @@ class OttSyncService
             $item['file_path'] = $item['localFilePath'];
         }
     }
-
+    public function getStreamUrl($netflixId, $cookieFile)
+    {
+        $scriptPath = '/home/server01/flixhn/extract_netflix_stream.py';
+        $cmd = sprintf('python3 %s %s %s 2>&1', $scriptPath, escapeshellarg($netflixId), escapeshellarg($cookieFile));
+        $output = shell_exec($cmd);
+        return json_decode($output, true) ?? ['success' => false];
+    }
     public function createDownloadTaskFromSearch(array $payload): MediaIngestTask
     {
         $title = trim($payload['title'] ?? '');
@@ -3839,7 +3943,7 @@ class OttSyncService
         $rawId = $payload['id'] ?? $payload['unique_id'] ?? null;
         $uniqueId = !empty($rawId) ? preg_replace('/[^a-zA-Z0-9_\-]/', '_', (string) $rawId) : ($provider . '_' . substr(md5($title . microtime()), 0, 8));
 
-                $targetFolderInput = !empty($payload['target_folder']) ? $payload['target_folder'] : "/storage/media/{$provider}/{$uniqueId}";
+        $targetFolderInput = !empty($payload['target_folder']) ? $payload['target_folder'] : "/storage/media/{$provider}/{$uniqueId}";
         $targetFolder = self::resolveAndEnsureTargetFolder($targetFolderInput, $provider);
 
         $seasonNum = (int) ($payload['season_number'] ?? 1);
@@ -3952,7 +4056,8 @@ class OttSyncService
                     candidateUrl: $posterUrl,
                     title: $title
                 );
-            } catch (\Throwable $e) {}
+            } catch (\Throwable $e) {
+            }
         }
 
         try {
@@ -3961,7 +4066,8 @@ class OttSyncService
             Log::warning("Error lanzando background worker: " . $e->getMessage());
             try {
                 ProcessMediaIngestJob::dispatch($ingestTask->id);
-            } catch (\Throwable $f) {}
+            } catch (\Throwable $f) {
+            }
         }
 
         return $ingestTask->fresh();
