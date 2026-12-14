@@ -611,7 +611,7 @@ class OttSyncService
         if (empty($url)) {
             return null;
         }
-        if (preg_match('#(?:netflix\.com/(?:[^/?#]+/)?(?:title|watch)/|[?&]jbv=)(\d+)#i', $url, $m)) {
+        if (preg_match('~(?:netflix\.com/(?:[^/?#]+/)?(?:title|watch)/|[?&]jbv=)(\d+)~i', $url, $m)) {
             return $m[1];
         }
         return null;
@@ -673,7 +673,7 @@ class OttSyncService
             } else {
                 // Asegurar que nunca se devuelva una URL /watch/ en resultados de búsqueda
                 $titleUrl = $webUrl !== ''
-                    ? preg_replace('#netflix\.com/(?:[^/?#]+/)?watch/(\d+)#i', 'netflix.com/title/$1', $webUrl)
+                    ? preg_replace('~netflix\.com/(?:[^/?#]+/)?watch/(\d+)~i', 'netflix.com/title/$1', $webUrl)
                     : 'https://www.netflix.com/search?q=' . rawurlencode((string) ($item['title'] ?? $cleanQuery));
                 $appUrl = (string) ($item['app_url'] ?? $titleUrl);
             }
