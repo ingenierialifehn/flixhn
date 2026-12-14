@@ -1859,8 +1859,7 @@ class OttSyncService
 
     /**
      * Extrae la URL oficial real y el deep-link nativo de la plataforma desde las ofertas JustWatch.
-     * Por defecto ($forceWatchUrl = false) devuelve la URL de ficha (/title/) en Netflix para búsqueda;
-     * solo usa /watch/ cuando se solicita explícitamente para reproducción ($forceWatchUrl = true).
+     * Cuando se detecta Netflix y existe un ID numérico, construye siempre la URL directa de reproducción (/watch/{ID}).
      */
     public static function extractOfferUrlsFromNode(array $node, string $platform, string $title = '', bool $forceWatchUrl = false): array
     {
@@ -1956,10 +1955,19 @@ class OttSyncService
         $netflixId = null;
         if ($norm === 'netflix') {
             $netflixId = self::extractNetflixIdFromUrl($webUrl);
+            if ($netflixId === null && is_array($offers)) {
+                foreach ($offers as $offer) {
+                    $candidateId = self::extractNetflixIdFromUrl(
+                        self::cleanExtractedUrl((string) ($offer['standardWebURL'] ?? ''))
+                    );
+                    if ($candidateId !== null) {
+                        $netflixId = $candidateId;
+                        break;
+                    }
+                }
+            }
             if ($netflixId !== null) {
-                $webUrl = $forceWatchUrl
-                    ? self::buildWatchUrl($netflixId)
-                    : "https://www.netflix.com/title/{$netflixId}";
+                $webUrl = "https://www.netflix.com/watch/{$netflixId}";
                 $appUrl = "netflix://title/{$netflixId}";
             }
         } elseif (str_contains($norm, 'disney')) {
