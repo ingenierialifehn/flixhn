@@ -15,7 +15,7 @@ def get_netflix_dash_manifest(netflix_id, cookie_file):
         "--no-check-certificates",
         "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         f"--cookies={cookie_file}",
-        "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "-f", "best", # Dejar que yt-dlp elija la mejor calidad disponible
         "--no-warnings",
         "--quiet",
         url
