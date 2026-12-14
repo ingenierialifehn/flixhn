@@ -324,14 +324,14 @@ class OttSyncController extends Controller
     }
 
     /**
-     * Búsqueda directa de Netflix vía JustWatch pública (OttSyncService::searchViaJustWatch)
-     * sin depender de cookies de sesión.
+     * Búsqueda robusta global usando OttSyncService::searchAllPlatforms (JustWatch prioridad #1)
+     * con respaldo directo a searchViaJustWatch para Netflix, ignorando cookies rotas.
      */
     public function searchNetflixInternal(Request $request, ?string $query = null)
     {
         $rawQuery = $query ?? $request->route('query');
         if ($rawQuery === null || trim((string) $rawQuery) === '') {
-            $rawQuery = $request->input('q') ?: $request->input('query', '');
+            $rawQuery = $request->input('query') ?: $request->input('q', '');
         }
         $cleanQuery = trim((string) $rawQuery);
 
@@ -358,14 +358,16 @@ class OttSyncController extends Controller
         $sessionData = $this->resolveNetflixSession();
 
         try {
-            /** @var OttSyncService $service */
-            $service = app(OttSyncService::class);
-            $results = $service->searchViaJustWatch($cleanQuery, ['netflix']);
+            // FORZAR el uso del motor global que ya funciona
+            // Esto ignora las cookies rotas para la búsqueda
+            $service = new OttSyncService();
+
+            // Usamos searchAllPlatforms que usa JustWatch como prioridad #1
+            $results = $service->searchAllPlatforms($cleanQuery);
+
+            // Si por alguna razón searchAllPlatforms falla (raro), intentamos fallback directo
             if (empty($results)) {
-                $cookies = OttSyncService::resolveNetflixCookies();
-                if ($cookies) {
-                    $results = $service->searchNetflixInternal($cleanQuery, $cookies);
-                }
+                $results = $service->searchViaJustWatch($cleanQuery, ['netflix']);
             }
 
             $viewData = [
