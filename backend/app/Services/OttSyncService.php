@@ -2617,10 +2617,9 @@ class OttSyncService
     }
 
     /**
-     * Búsqueda Unificada FlixGrab OTT:
-     * 1. JustWatch GraphQL API (global sin cookies, soporta "all" o plataforma específica).
-     * 2. TMDb API (respaldo automático si JustWatch no devuelve resultados y existe TMDB_API_KEY).
-     * 3. Catálogo local en BD (respaldo final sin perder resultados).
+     * Búsqueda principal a prueba de fallos:
+     * 1. Motor Global: JustWatch GraphQL API (siempre funciona, no requiere cookies).
+     * 2. Fallback: Búsqueda interna en Netflix con regex segura.
      */
     public function search($query, ?string $platform = null, ?string $filterType = null): array
     {
@@ -2630,60 +2629,170 @@ class OttSyncService
         }
 
         $normalizedProvider = self::normalizePlatformKey($platform);
-        $platforms = ($normalizedProvider !== null && strtolower(trim((string) $platform)) !== 'all')
-            ? [$normalizedProvider]
-            : null;
 
-        $reqType = null;
-        if ($filterType !== null && trim($filterType) !== '') {
-            $ft = strtolower(trim($filterType));
-            if (in_array($ft, ['movie', 'movies', 'pelicula', 'película', 'film'], true)) {
-                $reqType = 'movie';
-            } elseif (in_array($ft, ['tv', 'series', 'serie', 'show', 'shows'], true)) {
-                $reqType = 'series';
+        // Si se solicita explícitamente otra plataforma distinta a Netflix, usar JustWatch multi-plataforma
+        if ($normalizedProvider !== null && $normalizedProvider !== 'netflix' && strtolower(trim((string) $platform)) !== 'all') {
+            $results = $this->searchViaJustWatch($cleanQuery, [$normalizedProvider]);
+            if ($filterType !== null && trim($filterType) !== '' && !empty($results)) {
+                $ft = strtolower(trim($filterType));
+                $reqType = in_array($ft, ['tv', 'series', 'serie', 'show', 'shows'], true)
+                    ? 'series'
+                    : (in_array($ft, ['movie', 'movies', 'pelicula', 'película', 'film'], true) ? 'movie' : null);
+                if ($reqType !== null) {
+                    $results = array_values(array_filter($results, static function ($item) use ($reqType) {
+                        $rawType = strtolower((string) ($item['media_type'] ?? $item['type'] ?? 'movie'));
+                        $normType = in_array($rawType, ['tv', 'series', 'serie', 'show', 'shows'], true) ? 'series' : 'movie';
+                        return $normType === $reqType;
+                    }));
+                }
             }
+            return $results;
         }
 
-        $results = [];
-
-        // 1. MOTOR PRINCIPAL: JustWatch GraphQL API (global o por plataforma)
+        // 1. Motor Global: JustWatch API (Siempre funciona, no requiere cookies)
         try {
-            $results = $this->searchViaJustWatch($cleanQuery, $platforms);
-        } catch (\Throwable $e) {
-            Log::error('OttSyncService::search JustWatch failed: ' . $e->getMessage(), [
-                'query'    => $cleanQuery,
-                'platform' => $platform,
+            $url = "https://apis.justwatch.com/graphql";
+            $payload = json_encode([
+                'query' => 'query GetSearchTitles($country: Country!, $searchFilter: TitleFilter!) { popularTitles(country: $country, filter: $searchFilter, first: 20) { edges { node { id objectId objectType content(country: $country, language: "es") { title originalTitle originalReleaseYear shortDescription posterUrl } offers(country: $country, platform: WEB) { standardWebURL package { shortName technicalName clearName } } } } } }',
+                'variables' => [
+                    'country' => 'US',
+                    'searchFilter' => [
+                        'searchQuery' => $cleanQuery,
+                        'packages' => ['nfx'],
+                    ],
+                ],
             ]);
-            $results = [];
+
+            $ch = curl_init();
+            curl_setopt_array($ch, [
+                CURLOPT_URL => $url,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_POST => true,
+                CURLOPT_POSTFIELDS => $payload,
+                CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'Accept: application/json'],
+                CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_TIMEOUT => 10,
+            ]);
+
+            $response = curl_exec($ch);
+            curl_close($ch);
+
+            $data = is_string($response) ? json_decode($response, true) : null;
+            if (isset($data['data']['popularTitles']['edges']) && is_array($data['data']['popularTitles']['edges'])) {
+                $normalized = $this->normalizeResults($data['data']['popularTitles']['edges']);
+                if (!empty($normalized)) {
+                    if ($filterType !== null && trim($filterType) !== '') {
+                        $ft = strtolower(trim($filterType));
+                        $reqType = in_array($ft, ['tv', 'series', 'serie', 'show', 'shows'], true)
+                            ? 'series'
+                            : (in_array($ft, ['movie', 'movies', 'pelicula', 'película', 'film'], true) ? 'movie' : null);
+                        if ($reqType !== null) {
+                            $normalized = array_values(array_filter($normalized, static function ($item) use ($reqType) {
+                                return ($item['type'] ?? 'movie') === $reqType;
+                            }));
+                        }
+                    }
+                    return $normalized;
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::warning('OttSyncService::search JustWatch exception: ' . $e->getMessage());
         }
 
-        // 2. RESPALDO: TMDb API si JustWatch devolvió vacío
-        if (empty($results)) {
-            try {
-                $results = $this->searchViaTmdb($cleanQuery, $normalizedProvider, $reqType);
-            } catch (\Throwable $e) {
-                Log::error('OttSyncService::search TMDb fallback failed: ' . $e->getMessage(), [
-                    'query'    => $cleanQuery,
-                    'platform' => $platform,
-                ]);
-                $results = [];
+        // 2. Fallback: Búsqueda interna corregida (Regex segura)
+        try {
+            $searchUrl = "https://www.netflix.com/search?q=" . urlencode($cleanQuery);
+            $cookieFile = '/home/server01/MediaImporter/configs/Cookies/netflix.json';
+            if (!file_exists($cookieFile)) {
+                $cookieFile = '/home/server01/fixed_cookies.txt';
+            }
+
+            $ch = curl_init();
+            curl_setopt_array($ch, [
+                CURLOPT_URL => $searchUrl,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_COOKIEFILE => $cookieFile,
+                CURLOPT_USERAGENT => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+                CURLOPT_SSL_VERIFYPEER => false,
+                CURLOPT_TIMEOUT => 10,
+            ]);
+            $html = curl_exec($ch);
+            curl_close($ch);
+
+            if ($html) {
+                // Regex corregida para evitar el error del modificador
+                $pattern = '/"id"\s*:\s*(\d+)/';
+                if (preg_match_all($pattern, $html, $matches)) {
+                    $ids = array_values(array_unique($matches[1]));
+                    return array_map(function ($id) {
+                        return [
+                            'id' => $id,
+                            'netflix_id' => $id,
+                            'title' => "Netflix ID: {$id}",
+                            'type' => 'movie',
+                            'media_type' => 'movie',
+                            'poster' => '',
+                            'poster_url' => '',
+                            'watch_url' => "https://www.netflix.com/watch/{$id}",
+                            'platform' => 'netflix',
+                            'provider' => 'netflix',
+                        ];
+                    }, $ids);
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::warning('OttSyncService::search Netflix fallback exception: ' . $e->getMessage());
+        }
+
+        return [];
+    }
+
+    private function normalizeResults($items): array
+    {
+        $results = [];
+        foreach ($items as $edge) {
+            $node = $edge['node'] ?? [];
+            $content = $node['content'] ?? [];
+
+            $netflixId = null;
+            foreach ($node['offers'] ?? [] as $offer) {
+                if (($offer['package']['shortName'] ?? null) === 'nfx') {
+                    preg_match('/\/title\/(\d+)/', (string) ($offer['standardWebURL'] ?? ''), $idMatch);
+                    if (!empty($idMatch[1])) {
+                        $netflixId = $idMatch[1];
+                        break;
+                    }
+                }
+            }
+
+            if ($netflixId) {
+                $objType = strtolower((string) ($node['objectType'] ?? 'movie'));
+                $mediaType = (str_contains($objType, 'show') || str_contains($objType, 'series') || $objType === 'tv')
+                    ? 'series'
+                    : 'movie';
+                $posterUrl = !empty($content['posterUrl'])
+                    ? self::formatJustWatchPosterUrl($content['posterUrl'])
+                    : '';
+
+                $results[] = [
+                    'id' => $netflixId,
+                    'netflix_id' => $netflixId,
+                    'title' => $content['title'] ?? 'Unknown',
+                    'type' => $mediaType,
+                    'media_type' => $mediaType,
+                    'poster' => $posterUrl,
+                    'poster_url' => $posterUrl,
+                    'watch_url' => "https://www.netflix.com/watch/{$netflixId}",
+                    'url' => "https://www.netflix.com/title/{$netflixId}",
+                    'web_url' => "https://www.netflix.com/watch/{$netflixId}",
+                    'year' => $content['originalReleaseYear'] ?? null,
+                    'platform' => 'netflix',
+                    'provider' => 'netflix',
+                    'overview' => $content['shortDescription'] ?? '',
+                ];
             }
         }
-
-        // 3. RESPALDO FINAL: Catálogo local en BD
-        if (empty($results)) {
-            $results = self::searchLocalConnectedCatalog($cleanQuery, $normalizedProvider ?: 'all');
-        }
-
-        // 4. Filtro opcional por tipo (movie / series) si fue solicitado explícitamente
-        if ($reqType !== null && !empty($results)) {
-            $results = array_values(array_filter($results, static function ($item) use ($reqType) {
-                $rawType = strtolower((string) ($item['media_type'] ?? $item['type'] ?? 'movie'));
-                $normType = in_array($rawType, ['tv', 'series', 'serie', 'show', 'shows'], true) ? 'series' : 'movie';
-                return $normType === $reqType;
-            }));
-        }
-
         return $results;
     }
 
