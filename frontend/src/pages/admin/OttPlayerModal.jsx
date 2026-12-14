@@ -67,19 +67,17 @@ export default function OttPlayerModal({
     media?.streamUrl ||
     watchUrl ||
     (media ? `/api/media/stream?path=${encodeURIComponent(rawPath)}&title=${encodeURIComponent(media.title || 'FlixHN')}` : '');
+  const videoUrl = media?.videoUrl || media?.video_url || streamUrl;
 
-  const isHlsMode = Boolean(
-    media?.playbackMode === 'hls' ||
-    watchUrl ||
-    /\.m3u8(\?|$)/i.test(streamUrl) ||
-    /\/watch\/\d+/i.test(streamUrl)
-  );
+  const isHlsMode = Boolean(videoUrl && videoUrl.includes('.m3u8'));
 
-  const displaySourceUrl = isHlsMode ? (watchUrl || streamUrl) : rawPath;
+  const displaySourceUrl = isHlsMode
+    ? videoUrl
+    : (media?.videoUrl || media?.video_url || media?.streamUrl || watchUrl || rawPath);
 
-  // Inicializar reproductor HLS.js o fuente directa
+  // Inicializar reproductor HLS.js o fuente directa (MP4 / fallback)
   useEffect(() => {
-    if (!isOpen || !media) {
+    if (!isOpen || !media || !videoUrl) {
       destroyHls();
       return;
     }
@@ -88,62 +86,72 @@ export default function OttPlayerModal({
     setErrorDetail('');
 
     const video = videoRef.current;
-    if (!video || !streamUrl) return;
+    if (!video) return;
 
     destroyHls();
 
-    if (isHlsMode) {
-      console.log('[FlixGrab OttPlayerModal] Inicializando reproductor HLS.js con URL normalizada:', {
+    let hls = null;
+
+    // Detectar tipo de contenido
+    const isHls = videoUrl.includes('.m3u8');
+
+    const loadDirectVideo = () => {
+      if (hls) {
+        try {
+          hls.destroy();
+        } catch {}
+        hls = null;
+        hlsRef.current = null;
+      }
+      video.src = videoUrl;
+      video.load();
+      video.play().catch((e) => console.log('Play failed', e));
+    };
+
+    if (isHls && Hls.isSupported()) {
+      console.log('[FlixGrab OttPlayerModal] Inicializando reproductor HLS.js:', {
         title: media.title,
         netflixId: media.netflixId || media.netflix_id || null,
-        watchUrl: watchUrl || streamUrl,
-        streamUrl,
+        watchUrl: watchUrl || videoUrl,
+        videoUrl,
       });
 
-      if (Hls.isSupported()) {
-        const hls = new Hls({
-          enableWorker: true,
-          lowLatencyMode: true,
-          backBufferLength: 60,
-        });
-        hlsRef.current = hls;
+      hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: true,
+        backBufferLength: 60,
+      });
+      hlsRef.current = hls;
 
-        hls.loadSource(streamUrl);
-        hls.attachMedia(video);
+      hls.loadSource(videoUrl);
+      hls.attachMedia(video);
 
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          video.play().catch(() => {});
-        });
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        video.play().catch((e) => console.log('Autoplay blocked', e));
+      });
 
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data?.fatal) return;
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            setErrorDetail(`No se pudo cargar el flujo HLS desde ${streamUrl} (${data.details || 'NETWORK_ERROR'}).`);
-            setLoadError(true);
-            destroyHls();
-          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
-          } else {
-            setErrorDetail(`Error fatal del reproductor HLS (${data.details || data.type}).`);
-            setLoadError(true);
-            destroyHls();
-          }
-        });
-      } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = streamUrl;
-        video.play().catch(() => {});
-      } else {
-        setErrorDetail('Este navegador no soporta reproducción HLS (MSE).');
-        setLoadError(true);
-      }
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (!data?.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls.recoverMediaError();
+        } else {
+          // Si falla HLS, cargar directamente como fallback
+          console.warn('[FlixGrab OttPlayerModal] Fallo HLS, intentando carga directa:', data);
+          loadDirectVideo();
+        }
+      });
     } else {
-      console.log('[FlixGrab OttPlayerModal] Reproducción On-Net activa:', { media, rawPath, streamUrl });
-      video.src = streamUrl;
-      video.load();
-      video.play().catch(() => {});
+      // Si es MP4 o falla HLS, cargar directamente
+      console.log('[FlixGrab OttPlayerModal] Reproducción directa activa:', { media, rawPath, videoUrl });
+      loadDirectVideo();
     }
 
     return () => {
+      if (hls) {
+        try {
+          hls.destroy();
+        } catch {}
+      }
       destroyHls();
       if (video) {
         video.pause();
@@ -151,7 +159,7 @@ export default function OttPlayerModal({
         video.load();
       }
     };
-  }, [isOpen, media, streamUrl, watchUrl, rawPath, isHlsMode, retrySeed, destroyHls]);
+  }, [isOpen, media, videoUrl, watchUrl, rawPath, retrySeed, destroyHls]);
 
   if (!isOpen || !media) return null;
 
@@ -164,7 +172,7 @@ export default function OttPlayerModal({
   };
 
   const handleOpenExternal = () => {
-    window.open(watchUrl || streamUrl, '_blank', 'noopener,noreferrer');
+    window.open(watchUrl || videoUrl, '_blank', 'noopener,noreferrer');
   };
 
   return (
@@ -267,7 +275,8 @@ export default function OttPlayerModal({
               preload="auto"
               poster={media.poster || media.poster_url || undefined}
               onError={() => {
-                if (!isHlsMode) {
+                if (!hlsRef.current && videoRef.current?.getAttribute('src')) {
+                  setErrorDetail(`No se pudo reproducir el video desde ${videoUrl}.`);
                   setLoadError(true);
                 }
               }}

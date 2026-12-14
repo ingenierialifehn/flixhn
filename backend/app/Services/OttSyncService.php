@@ -3868,6 +3868,28 @@ class OttSyncService
         $output = shell_exec($cmd);
         return json_decode($output, true) ?? ['success' => false];
     }
+
+    public function getNetflixFallbackStream($netflixId)
+    {
+        $cookieFile = '/home/server01/MediaImporter/configs/Cookies/netflix.json';
+        if (!file_exists($cookieFile)) {
+            $cookieFile = '/home/server01/fixed_cookies.txt';
+        }
+
+        $script = '/home/server01/flixhn/extract_netflix_stream.py';
+        $cmd = sprintf('python3 %s %s %s', $script, escapeshellarg($netflixId), escapeshellarg($cookieFile));
+        $output = shell_exec($cmd);
+
+        $data = is_string($output) ? json_decode($output, true) : null;
+
+        if (!empty($data['success']) && !empty($data['url'])) {
+            // Limpiar saltos de línea
+            $cleanUrl = trim(explode("\n", $data['url'])[0]);
+            return ['success' => true, 'url' => $cleanUrl];
+        }
+
+        return ['success' => false];
+    }
     public function createDownloadTaskFromSearch(array $payload): MediaIngestTask
     {
         $title = trim($payload['title'] ?? '');
