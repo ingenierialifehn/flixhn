@@ -42,7 +42,8 @@ function setupPlayer(videoRef, url, { onError, preferDash = false } = {}) {
         'No se pudo reproducir el manifiesto DASH (.mpd).';
       onError?.(`Error DASH: ${msg}`);
     });
-    dashPlayer.initialize(video, url, true);
+    dashPlayer.initialize(video, undefined, true);
+    dashPlayer.attachSource(url);
     return { hls: null, dashPlayer };
   }
 
@@ -105,14 +106,15 @@ function extractTokenTitleId(activeMedia, watchUrl) {
 /**
  * OttPlayerModal
  * Reproductor DASH (dash.js), HLS (hls.js) y MP4 directo embebido en el panel admin.
- * Para contenido OTT/Netflix solicita al backend una URL con token fresco en
- * `/api/get-netflix-token/{id}` antes de inicializar el reproductor.
+ * Para contenido OTT/Netflix obtiene el manifiesto DASH vía proxy en
+ * `/api/get-netflix-token/{id}/manifest/` y lo carga en dash.js mediante Blob URL.
  */
 export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
   const activeMedia = media || videoData;
   const videoRef = useRef(null);
   const hlsRef = useRef(null);
   const dashPlayerRef = useRef(null);
+  const manifestBlobUrlRef = useRef(null);
   const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [errorDetail, setErrorDetail] = useState('');
@@ -212,6 +214,12 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
         } catch {}
         dashPlayerRef.current = null;
       }
+      if (manifestBlobUrlRef.current) {
+        try {
+          URL.revokeObjectURL(manifestBlobUrlRef.current);
+        } catch {}
+        manifestBlobUrlRef.current = null;
+      }
       if (videoRef.current) {
         videoRef.current.pause();
         videoRef.current.removeAttribute('src');
@@ -256,48 +264,62 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
           ? localStorage.getItem('flixhn_token') || localStorage.getItem('token')
           : null;
 
-      // Pedir al backend que genere una URL con tokens frescos
-      fetch(`/api/get-netflix-token/${encodeURIComponent(tokenTitleId)}`, {
+      const manifestEndpoint = `/api/get-netflix-token/${encodeURIComponent(tokenTitleId)}/manifest/`;
+
+      // Usar el endpoint proxy del backend para obtener el manifiesto DASH sin problemas de CORS
+      fetch(manifestEndpoint, {
         method: 'GET',
         signal: controller.signal,
         headers: {
-          Accept: 'application/json',
+          Accept: 'application/dash+xml, application/xml, text/xml, */*',
           ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
         },
       })
         .then(async (response) => {
-          const payload = await response.json().catch(() => ({}));
           if (!response.ok) {
-            throw new Error(
-              payload?.error ||
-                payload?.message ||
-                `El backend respondió HTTP ${response.status} al solicitar el token.`
-            );
+            let errorMessage = `HTTP error! status: ${response.status}`;
+            try {
+              const errBody = await response.text();
+              if (errBody) {
+                try {
+                  const parsed = JSON.parse(errBody);
+                  if (parsed?.error || parsed?.message) {
+                    errorMessage = parsed.error || parsed.message;
+                  }
+                } catch {
+                  // Mantener mensaje HTTP si la respuesta no es JSON
+                }
+              }
+            } catch {
+              // Ignorar error leyendo el cuerpo
+            }
+            throw new Error(errorMessage);
           }
-          return payload;
+          return response.text();
         })
-        .then((data) => {
-          if (cancelled) return;
-          const freshUrl = typeof data?.url === 'string' ? data.url.trim() : '';
-          if (freshUrl) {
-            setTokenizedUrl(freshUrl);
-            setLoadingToken(false);
-            mountPlayer(freshUrl, true);
-          } else {
-            console.error('[OttPlayerModal] No se pudo obtener la URL desde el backend:', data);
-            setLoadingToken(false);
-            setErrorDetail(
-              data?.error || data?.message || 'No se pudo obtener la URL de reproducción con token.'
-            );
-            setLoadError(true);
+        .then((manifestXml) => {
+          if (cancelled || !videoRef.current) return;
+
+          const trimmedXml = typeof manifestXml === 'string' ? manifestXml.trim() : '';
+          if (!trimmedXml) {
+            throw new Error('El backend devolvió un manifiesto DASH vacío.');
           }
+
+          // Crear un Blob URL con el manifiesto XML para dash.js
+          const blob = new Blob([trimmedXml], { type: 'application/dash+xml' });
+          const blobUrl = URL.createObjectURL(blob);
+          manifestBlobUrlRef.current = blobUrl;
+
+          setTokenizedUrl(manifestEndpoint);
+          setLoadingToken(false);
+          mountPlayer(blobUrl, true);
         })
         .catch((error) => {
           if (cancelled || error?.name === 'AbortError') return;
-          console.error('[OttPlayerModal] Error solicitando token al backend:', error);
+          console.error('[OttPlayerModal] Error obteniendo el manifiesto DASH:', error);
           setLoadingToken(false);
           setErrorDetail(
-            error?.message || 'Error al comunicarse con el backend para obtener el token.'
+            error?.message || 'Error al obtener el manifiesto DASH desde el backend.'
           );
           setLoadError(true);
         });
@@ -428,10 +450,10 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
             <div className="text-center p-8 space-y-3 max-w-md">
               <RefreshCw className="w-10 h-10 text-amber-400 mx-auto animate-spin" />
               <h3 className="text-sm font-bold text-zinc-200">
-                Obteniendo token de reproducción...
+                Obteniendo manifiesto DASH...
               </h3>
               <p className="text-xs text-zinc-400">
-                Solicitando URL fresca al backend para el título{' '}
+                Solicitando manifiesto proxy al backend para el título{' '}
                 <span className="font-mono text-zinc-200">{tokenTitleId}</span>.
               </p>
             </div>
