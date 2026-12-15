@@ -72,8 +72,12 @@ services:
         condition: service_healthy
       auth_worker:
         condition: service_started
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "ottsync.com:2.57.91.91"
     networks:
       - flixhn_net
 
