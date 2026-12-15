@@ -1,22 +1,35 @@
 # views.py
 import requests
 from django.http import JsonResponse
+from django.views.decorators.csrf import csrf_exempt
 
+@csrf_exempt
 def get_netflix_token(request, title_id):
-    # Obtener cookies frescas de OTTSync
+    """
+    Obtiene cookies frescas de OTTSync y construye la URL del manifiesto DASH
+    """
     otsync_url = f"https://ottsync.com/api/v1/stream/{title_id}"
-    response = requests.get(otsync_url)
+    
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'application/json'
+    }
+    
+    response = requests.get(otsync_url, headers=headers)
     
     if response.status_code == 200:
         data = response.json()
-        # Extraer la URL del manifiesto DASH
         manifest_url = data.get('url')
         
-        # Si la URL contiene "watch", agregar el token de reproducción
-        if "watch" in manifest_url:
-            # Agregar el token necesario para reproducir
-            manifest_url += "&token=YOUR_TOKEN_HERE"
+        if not manifest_url:
+            return JsonResponse({'error': 'No se encontró URL del manifiesto'}, status=404)
+        
+        # Construir la URL final con el token de reproducción
+        if '?' in manifest_url:
+            final_url = f"{manifest_url}&token={data.get('token', '')}"
+        else:
+            final_url = f"{manifest_url}?token={data.get('token', '')}"
             
-        return JsonResponse({'url': manifest_url})
+        return JsonResponse({'url': final_url})
     else:
-        return JsonResponse({'error': 'No se pudo obtener la URL'}, status=500)
+        return JsonResponse({'error': f'Error de OTTSync: {response.status_code}'}, status=500)
