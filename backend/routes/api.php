@@ -1,5 +1,6 @@
 <?php
 
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\AuthController;
@@ -459,21 +460,23 @@ Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetflixToken']);
 Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
+    // Usar HTTPS pero sin verificar certificado
     $otsync_url = "https://ottsync.com/api/v1/stream/" . $title_id;
 
-    // Desactivar verificación SSL
     $response = Http::withHeaders([
         'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Accept' => 'application/json'
-    ])->withoutVerifying()->get($otsync_url);
+    ])->timeout(30)->withoutVerifying()->get($otsync_url);
 
     if ($response->successful()) {
         $data = $response->json();
-        $manifest_url = $data['url'] ?? '';
 
-        if (!$manifest_url) {
-            return response()->json(['error' => 'No se encontró URL del manifiesto'], 404);
+        // Verificar que sea realmente JSON y no HTML
+        if (!$data || !isset($data['url'])) {
+            return response()->json(['error' => 'Respuesta inválida de OTTSync'], 500);
         }
+
+        $manifest_url = $data['url'];
 
         // Construir URL final con token
         $final_url = strpos($manifest_url, '?') !== false
@@ -483,7 +486,7 @@ Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
         return response()->json(['url' => $final_url]);
     }
 
-    return response()->json(['error' => 'Error obteniendo datos de OTTSync'], 500);
+    return response()->json(['error' => 'Error obteniendo datos de OTTSync: ' . $response->status()], 500);
 });
 
 Route::prefix('v1')->group(function () {
