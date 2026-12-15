@@ -460,36 +460,19 @@ Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetflixToken']);
 Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
-    // Usar allorigins como proxy
-    $proxy_url = "https://api.allorigins.win/get?url=" . urlencode("https://ottsync.com/api/v1/stream/" . $title_id);
+    // Construir la URL interna que ya funciona
+    $internal_stream_url = "/api/stream/title/" . $title_id;
     
-    $ch = curl_init();
-    curl_setopt($ch, CURLOPT_URL, $proxy_url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+    // O si prefieres obtener la URL absoluta completa para el frontend:
+    // $base_url = config('app.url'); // Asegúrate de tener APP_URL configurado correctamente
+    // $full_url = $base_url . $internal_stream_url;
     
-    $response = curl_exec($ch);
-    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-    
-    if ($http_code === 200 && $response) {
-        $proxy_data = json_decode($response, true);
-        
-        if ($proxy_data && isset($proxy_data['contents'])) {
-            $ottsync_data = json_decode($proxy_data['contents'], true);
-            
-            if ($ottsync_data && isset($ottsync_data['url'])) {
-                $manifest_url = $ottsync_data['url'];
-                $final_url = strpos($manifest_url, '?') !== false 
-                    ? $manifest_url . "&token=" . ($ottsync_data['token'] ?? '')
-                    : $manifest_url . "?token=" . ($ottsync_data['token'] ?? '');
-                    
-                return response()->json(['url' => $final_url]);
-            }
-        }
-    }
-    
-    return response()->json(['error' => 'Error obteniendo datos de OTTSync'], 500);
+    // Retornamos la URL relativa que Nginx resolverá automáticamente
+    return response()->json([
+        'url' => $internal_stream_url,
+        'type' => 'dash', // Indicar que es DASH
+        'source' => 'local_flixhn' // Fuente interna
+    ]);
 });
 
 Route::prefix('v1')->group(function () {
