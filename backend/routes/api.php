@@ -460,35 +460,27 @@ Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetflixToken']);
 Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
-    // Llamar al script PHP local en lugar de hacer curl directo
-    $default_base = gethostbyname('nginx') !== 'nginx'
-        ? 'http://nginx'
-        : 'http://127.0.0.1:' . env('PORT', 80);
-    $base_url = rtrim((string) env('INTERNAL_NGINX_URL', $default_base), '/');
-    $proxy_url = $base_url . '/ottsync_proxy.php?title_id=' . urlencode($title_id);
+    // Usa el proxy local en lugar de curl directo
+    $proxy_url = "http://localhost:8081/?title_id=" . $title_id;
 
-    try {
-        $response = Http::timeout(35)->get($proxy_url);
+    $response = Http::get($proxy_url);
 
-        if ($response->successful()) {
-            $data = $response->json();
+    if ($response->successful()) {
+        $data = $response->json();
 
-            if (!$data || !isset($data['url'])) {
-                return response()->json(['error' => 'Respuesta inválida'], 500);
-            }
-
-            $manifest_url = $data['url'];
-            $final_url = strpos($manifest_url, '?') !== false
-                ? $manifest_url . '&token=' . ($data['token'] ?? '')
-                : $manifest_url . '?token=' . ($data['token'] ?? '');
-
-            return response()->json(['url' => $final_url]);
+        if (!$data || !isset($data['url'])) {
+            return response()->json(['error' => 'Respuesta inválida'], 500);
         }
 
-        return response()->json(['error' => 'Error'], 500);
-    } catch (\Exception $e) {
-        return response()->json(['error' => 'Excepción: ' . $e->getMessage()], 500);
+        $manifest_url = $data['url'];
+        $final_url = strpos($manifest_url, '?') !== false
+            ? $manifest_url . "&token=" . ($data['token'] ?? '')
+            : $manifest_url . "?token=" . ($data['token'] ?? '');
+
+        return response()->json(['url' => $final_url]);
     }
+
+    return response()->json(['error' => 'Error obteniendo datos de OTTSync'], 500);
 });
 
 Route::prefix('v1')->group(function () {
