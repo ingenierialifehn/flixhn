@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>FlixHN Player Test</title>
+    <style>
+        body {
+            background: #000;
+            color: white;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            font-family: Arial, sans-serif;
+        }
+        .container {
+            width: 80%;
+            max-width: 800px;
+        }
+        video {
+            width: 100%;
+            border-radius: 8px;
+        }
+        .status {
+            text-align: center;
+            padding: 20px;
+            font-size: 18px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div id="status" class="status">Cargando...</div>
+        <video id="player" controls style="display: none;"></video>
+    </div>
+
+    <script>
+        // ID del título (Death Note)
+        const titleId = '25055';
+        
+        fetch(`/api/get-netflix-token/${titleId}/manifest`)
+            .then(response => response.json())
+            .then(data => {
+                document.getElementById('status').style.display = 'none';
+                const video = document.getElementById('player');
+                
+                // Construir URL completa
+                const url = window.location.origin + data.url;
+                video.src = url;
+                video.style.display = 'block';
+                video.play();
+            })
+            .catch(error => {
+                document.getElementById('status').textContent = 'Error: ' + error.message;
+            });
+    </script>
+</body>
+</html>
