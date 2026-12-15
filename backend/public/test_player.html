@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="es">
+
 <head>
     <meta charset="UTF-8">
     <title>FlixHN Player Test</title>
@@ -14,14 +15,17 @@
             margin: 0;
             font-family: Arial, sans-serif;
         }
+
         .container {
             width: 80%;
             max-width: 800px;
         }
+
         video {
             width: 100%;
             border-radius: 8px;
         }
+
         .status {
             text-align: center;
             padding: 20px;
@@ -29,6 +33,7 @@
         }
     </style>
 </head>
+
 <body>
     <div class="container">
         <div id="status" class="status">Cargando...</div>
@@ -38,13 +43,13 @@
     <script>
         // ID del título (Death Note)
         const titleId = '25055';
-        
+
         fetch(`/api/get-netflix-token/${titleId}/manifest`)
             .then(response => response.json())
             .then(data => {
                 document.getElementById('status').style.display = 'none';
                 const video = document.getElementById('player');
-                
+
                 // Construir URL completa
                 const url = window.location.origin + data.url;
                 video.src = url;
@@ -56,4 +61,5 @@
             });
     </script>
 </body>
+
 </html>
