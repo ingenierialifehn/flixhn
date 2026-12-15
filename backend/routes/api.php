@@ -463,30 +463,34 @@ Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
     // Usar HTTPS pero sin verificar certificado
     $otsync_url = "https://ottsync.com/api/v1/stream/" . $title_id;
 
-    $response = Http::withHeaders([
-        'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Accept' => 'application/json'
-    ])->timeout(30)->withoutVerifying()->get($otsync_url);
+    try {
+        $response = Http::withHeaders([
+            'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Accept' => 'application/json'
+        ])->timeout(30)->withoutVerifying()->get($otsync_url);
 
-    if ($response->successful()) {
-        $data = $response->json();
+        if ($response->successful()) {
+            $data = $response->json();
 
-        // Verificar que sea realmente JSON y no HTML
-        if (!$data || !isset($data['url'])) {
-            return response()->json(['error' => 'Respuesta inválida de OTTSync'], 500);
+            if (!$data || !isset($data['url'])) {
+                return response()->json(['error' => 'Respuesta inválida de OTTSync'], 500);
+            }
+
+            $manifest_url = $data['url'];
+
+            // Construir URL final con token
+            $final_url = strpos($manifest_url, '?') !== false
+                ? $manifest_url . "&token=" . ($data['token'] ?? '')
+                : $manifest_url . "?token=" . ($data['token'] ?? '');
+
+            return response()->json(['url' => $final_url]);
         }
 
-        $manifest_url = $data['url'];
+        return response()->json(['error' => 'Error OTTSync: ' . $response->status()], 500);
 
-        // Construir URL final con token
-        $final_url = strpos($manifest_url, '?') !== false
-            ? $manifest_url . "&token=" . ($data['token'] ?? '')
-            : $manifest_url . "?token=" . ($data['token'] ?? '');
-
-        return response()->json(['url' => $final_url]);
+    } catch (\Exception $e) {
+        return response()->json(['error' => 'Excepción: ' . $e->getMessage()], 500);
     }
-
-    return response()->json(['error' => 'Error obteniendo datos de OTTSync: ' . $response->status()], 500);
 });
 
 Route::prefix('v1')->group(function () {
