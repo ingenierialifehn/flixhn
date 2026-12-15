@@ -460,34 +460,32 @@ Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetflixToken']);
 Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
-    // Usar HTTPS pero sin verificar certificado
-    $otsync_url = "https://ottsync.com/api/v1/stream/" . $title_id;
+    // Llamar al script PHP local en lugar de hacer curl directo
+    $default_base = gethostbyname('nginx') !== 'nginx'
+        ? 'http://nginx'
+        : 'http://127.0.0.1:' . env('PORT', 80);
+    $base_url = rtrim((string) env('INTERNAL_NGINX_URL', $default_base), '/');
+    $proxy_url = $base_url . '/ottsync_proxy.php?title_id=' . urlencode($title_id);
 
     try {
-        $response = Http::withHeaders([
-            'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'Accept' => 'application/json'
-        ])->timeout(30)->withoutVerifying()->get($otsync_url);
+        $response = Http::timeout(35)->get($proxy_url);
 
         if ($response->successful()) {
             $data = $response->json();
 
             if (!$data || !isset($data['url'])) {
-                return response()->json(['error' => 'Respuesta inválida de OTTSync'], 500);
+                return response()->json(['error' => 'Respuesta inválida'], 500);
             }
 
             $manifest_url = $data['url'];
-
-            // Construir URL final con token
             $final_url = strpos($manifest_url, '?') !== false
-                ? $manifest_url . "&token=" . ($data['token'] ?? '')
-                : $manifest_url . "?token=" . ($data['token'] ?? '');
+                ? $manifest_url . '&token=' . ($data['token'] ?? '')
+                : $manifest_url . '?token=' . ($data['token'] ?? '');
 
             return response()->json(['url' => $final_url]);
         }
 
-        return response()->json(['error' => 'Error OTTSync: ' . $response->status()], 500);
-
+        return response()->json(['error' => 'Error'], 500);
     } catch (\Exception $e) {
         return response()->json(['error' => 'Excepción: ' . $e->getMessage()], 500);
     }
