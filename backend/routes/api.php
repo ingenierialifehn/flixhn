@@ -465,7 +465,7 @@ Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
     
     return response()->json([
         'url' => $stream_url,
-        'type' => 'mp4', // Es un video mp4 directo, no DASH
+        'type' => 'mp4',
         'source' => 'local_flixhn'
     ]);
 });
