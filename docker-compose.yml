@@ -188,6 +188,18 @@ services:
     networks:
       - flixhn_net
 
+  # Nginx Proxy para OTT Sync
+  nginx-ottsync-proxy:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx-ottsync.conf:/etc/nginx/conf.d/default.conf
+    depends_on:
+      - backend
+    networks:
+      - flixhn_net
+
 volumes:
   db_data:
     driver: local
@@ -201,6 +213,12 @@ volumes:
     external: true
   backend_storage_logs:
     external: true
+  nginx-ottsync.conf:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ./nginx-ottsync.conf
 
 networks:
   flixhn_net:
