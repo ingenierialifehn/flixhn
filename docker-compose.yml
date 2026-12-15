@@ -67,6 +67,7 @@ services:
       YTDLP_FRAGMENT_RETRIES: ${YTDLP_FRAGMENT_RETRIES:-3}
       YTDLP_RETRY_SOURCES: ${YTDLP_RETRY_SOURCES:-3}
       YTDLP_LIMIT_RATE: ${YTDLP_LIMIT_RATE:-}
+      CURL_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
     depends_on:
       db:
         condition: service_healthy
