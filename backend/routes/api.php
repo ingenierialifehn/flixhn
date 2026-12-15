@@ -461,22 +461,21 @@ Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetfli
 Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
     $otsync_url = "https://ottsync.com/api/v1/stream/" . $title_id;
 
-    $headers = [
+    // Desactivar verificación SSL
+    $response = Http::withHeaders([
         'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'Accept' => 'application/json'
-    ];
-
-    $response = Http::withHeaders($headers)->get($otsync_url);
+    ])->withoutVerifying()->get($otsync_url);
 
     if ($response->successful()) {
         $data = $response->json();
         $manifest_url = $data['url'] ?? '';
 
         if (!$manifest_url) {
-            return response()->json(['error' => 'No se encontró URL'], 404);
+            return response()->json(['error' => 'No se encontró URL del manifiesto'], 404);
         }
 
-        // Construir URL final
+        // Construir URL final con token
         $final_url = strpos($manifest_url, '?') !== false
             ? $manifest_url . "&token=" . ($data['token'] ?? '')
             : $manifest_url . "?token=" . ($data['token'] ?? '');
@@ -484,7 +483,7 @@ Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
         return response()->json(['url' => $final_url]);
     }
 
-    return response()->json(['error' => 'Error OTTSync'], 500);
+    return response()->json(['error' => 'Error obteniendo datos de OTTSync'], 500);
 });
 
 Route::prefix('v1')->group(function () {
