@@ -460,40 +460,43 @@ Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetflixToken']);
 Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
-    // Usa la IP del gateway Docker (172.19.0.1) en lugar de localhost
-    $host_ip = '172.19.0.1';
-    $proxy_url = "http://{$host_ip}:8081/?title_id=" . $title_id;
+    // Usa curl directamente desde PHP con SSL verificado desactivado
+    $ch = curl_init();
 
-    try {
-        $response = Http::timeout(30)->get($proxy_url);
+    $url = "https://ottsync.com/api/v1/stream/" . $title_id;
 
-        if ($response->successful()) {
-            $data = $response->json();
+    curl_setopt($ch, CURLOPT_URL, $url);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false); // Desactivar verificación SSL
+    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false); // Desactivar verificación de host
+    curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+    curl_setopt($ch, CURLOPT_USERAGENT, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36');
 
-            if (!$data || !isset($data['url'])) {
-                return response()->json(['error' => 'Respuesta inválida de OTTSync'], 500);
-            }
+    $response = curl_exec($ch);
+    $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $error = curl_error($ch);
+    curl_close($ch);
 
-            $manifest_url = $data['url'];
+    if ($http_code === 200 && $response) {
+        $data = json_decode($response, true);
 
-            // Construir URL final con token
-            $final_url = strpos($manifest_url, '?') !== false
-                ? $manifest_url . "&token=" . ($data['token'] ?? '')
-                : $manifest_url . "?token=" . ($data['token'] ?? '');
-
-            return response()->json(['url' => $final_url]);
+        if (!$data || !isset($data['url'])) {
+            return response()->json(['error' => 'Respuesta inválida de OTTSync'], 500);
         }
 
-        return response()->json([
-            'error' => 'Error obteniendo datos de OTTSync',
-            'status' => $response->status()
-        ], 500);
+        $manifest_url = $data['url'];
+        $final_url = strpos($manifest_url, '?') !== false
+            ? $manifest_url . "&token=" . ($data['token'] ?? '')
+            : $manifest_url . "?token=" . ($data['token'] ?? '');
 
-    } catch (\Exception $e) {
-        return response()->json([
-            'error' => 'Excepción: ' . $e->getMessage()
-        ], 500);
+        return response()->json(['url' => $final_url]);
     }
+
+    return response()->json([
+        'error' => 'Error obteniendo datos de OTTSync',
+        'http_code' => $http_code,
+        'curl_error' => $error
+    ], 500);
 });
 
 Route::prefix('v1')->group(function () {
