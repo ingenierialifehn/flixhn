@@ -1,5 +1,6 @@
 <?php
 
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\TitleController;
@@ -457,6 +458,34 @@ Route::match(['get', 'post'], '/ottsync/search-netflix-internal/{query?}', [OttS
 Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetflixToken']);
+Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
+    $otsync_url = "https://ottsync.com/api/v1/stream/" . $title_id;
+
+    $headers = [
+        'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept' => 'application/json'
+    ];
+
+    $response = Http::withHeaders($headers)->get($otsync_url);
+
+    if ($response->successful()) {
+        $data = $response->json();
+        $manifest_url = $data['url'] ?? '';
+
+        if (!$manifest_url) {
+            return response()->json(['error' => 'No se encontró URL'], 404);
+        }
+
+        // Construir URL final
+        $final_url = strpos($manifest_url, '?') !== false
+            ? $manifest_url . "&token=" . ($data['token'] ?? '')
+            : $manifest_url . "?token=" . ($data['token'] ?? '');
+
+        return response()->json(['url' => $final_url]);
+    }
+
+    return response()->json(['error' => 'Error OTTSync'], 500);
+});
 
 Route::prefix('v1')->group(function () {
     Route::post('/download', [OttProviderController::class, 'download']);
