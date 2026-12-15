@@ -1,4 +1,4 @@
-# flixhn/views.py (agrega esto al final si no está)
+# Agrega esto al FINAL de /home/server01/flixhn/views.py
 
 import requests
 from django.http import JsonResponse
