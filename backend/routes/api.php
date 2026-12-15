@@ -461,17 +461,12 @@ Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetflixToken']);
 Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
     // Construir la URL interna que ya funciona
-    $internal_stream_url = "/api/stream/title/" . $title_id;
+    $stream_url = "/api/stream/title/" . $title_id;
     
-    // O si prefieres obtener la URL absoluta completa para el frontend:
-    // $base_url = config('app.url'); // Asegúrate de tener APP_URL configurado correctamente
-    // $full_url = $base_url . $internal_stream_url;
-    
-    // Retornamos la URL relativa que Nginx resolverá automáticamente
     return response()->json([
-        'url' => $internal_stream_url,
-        'type' => 'dash', // Indicar que es DASH
-        'source' => 'local_flixhn' // Fuente interna
+        'url' => $stream_url,
+        'type' => 'mp4', // Es un video mp4 directo, no DASH
+        'source' => 'local_flixhn'
     ]);
 });
 
