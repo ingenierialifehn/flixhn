@@ -46,6 +46,6 @@ class OTTSyncProxyHandler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    server = http.server.HTTPServer(('0.0.0.0', 8080), OTTSyncProxyHandler)
-    print("Servidor corriendo en puerto 8080")
+    server = http.server.HTTPServer(('0.0.0.0', 8081), OTTSyncProxyHandler)
+    print("Servidor corriendo en puerto 8081")
     server.serve_forever()
