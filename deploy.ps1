@@ -34,18 +34,19 @@ $RemoteCommands = @(
     "cd ~/flixhn",
     # Asegurar permisos sobre Docker y restaurar propietario de bootstrap/cache antes de git para evitar 'Permiso denegado'
     "echo '$ServerPass' | sudo -S chmod 666 /var/run/docker.sock 2>/dev/null || true",
+    "echo '$ServerPass' | sudo -S chown -R ${ServerUser}:${ServerUser} ~/.docker 2>/dev/null || true",
     "echo '$ServerPass' | sudo -S chown -R ${ServerUser}:${ServerUser} ~/flixhn/backend/bootstrap/cache 2>/dev/null || true",
     "git config core.fileMode false",
     "git fetch origin $Branch",
     "git reset --hard origin/$Branch",
     "git clean -fd -e frontend/public/mpegts.js -e backend/storage/media",
     "chmod +x ~/flixhn/scripts/convert_to_hls.sh 2>/dev/null || true",
-    "docker compose up -d --build backend flixgrab_daemon 2>/dev/null || docker-compose up -d --build backend flixgrab_daemon 2>/dev/null || true",
+    "docker compose up -d --build frontend backend flixgrab_daemon 2>/dev/null || docker-compose up -d --build frontend backend flixgrab_daemon 2>/dev/null || true",
     "docker compose up -d 2>/dev/null || docker-compose up -d 2>/dev/null || true",
 
-    # 1. Blindar contenedor Frontend (eliminar /node_modules raíz duplicado y asegurar mpegts.js)
+    # 1. Blindar contenedor Frontend (eliminar /node_modules raíz duplicado, enlazar /tmp/node_modules y asegurar mpegts.js)
     "docker exec -u root flixhn_frontend rm -rf /node_modules /tmp/.vite 2>/dev/null || true",
-    "docker exec -u root flixhn_frontend sh -c 'cp /app/node_modules/mpegts.js/dist/mpegts.js /app/public/mpegts.js 2>/dev/null || true && chown -R node:node /app/node_modules'",
+    "docker exec -u root flixhn_frontend sh -c 'ln -sfn /app/node_modules /tmp/node_modules && cp /app/node_modules/mpegts.js/dist/mpegts.js /app/public/mpegts.js 2>/dev/null || true && chown -R node:node /app/node_modules'",
 
     # 2. Tareas de Backend (Laravel)
     "mkdir -p /home/server01/MediaImporter && chmod 777 /home/server01/MediaImporter 2>/dev/null || true",

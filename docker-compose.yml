@@ -96,6 +96,8 @@ services:
     command: >
       sh -c "cp /app/vite.config.js /tmp/vite.config.js 2>/dev/null;
              cp /app/fs-shim.js /tmp/fs-shim.js 2>/dev/null;
+             ln -sfn /app/node_modules /tmp/node_modules;
+             [ -d /app/node_modules/dashjs ] || NODE_OPTIONS='' npm install --legacy-peer-deps;
              /app/node_modules/.bin/vite --config /tmp/vite.config.js --host 0.0.0.0"
     networks:
       - flixhn_net
