@@ -4,11 +4,14 @@ namespace App\Http\Controllers;
 
 use App\Models\OttContent;
 use App\Models\OttSession;
+use App\Models\Title;
+use App\Services\Ott\Security\StreamTokenSigner;
 use App\Services\OttSyncService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 
@@ -466,6 +469,146 @@ class OttSyncController extends Controller
         }
 
         return $watchUrl;
+    }
+
+    /**
+     * GET /api/get-netflix-token/{titleId}
+     * Resuelve la URL de reproducción (OTTSync externo si está configurado, activo local o /watch/{id})
+     * y adjunta un token HMAC fresco firmado para OttPlayerModal.
+     */
+    public function getNetflixToken(Request $request, string $titleId): JsonResponse
+    {
+        $extracted = OttSyncService::extractNetflixIdFromUrl($titleId);
+        $cleanId = $extracted ?? preg_replace('/[^a-zA-Z0-9_-]/', '', trim($titleId));
+
+        if ($cleanId === '') {
+            return response()->json([
+                'success' => false,
+                'error'   => 'ID de título inválido.',
+            ], 422);
+        }
+
+        try {
+            $tokenData = StreamTokenSigner::generateToken($cleanId, 7200, $request->ip());
+            $playbackToken = $tokenData['token'];
+
+            $session = $this->resolveNetflixSession();
+            $cookies = '';
+            try {
+                $cookies = OttSyncService::resolveNetflixCookies();
+            } catch (\Throwable $e) {
+                Log::warning('OttSyncController::getNetflixToken resolveNetflixCookies: ' . $e->getMessage());
+            }
+
+            $manifestUrl = null;
+            $source = 'watch_fallback';
+
+            // 1. Si hay un endpoint externo de OTTSync configurado en .env, consultar manifiesto fresco
+            $externalBase = trim((string) (env('OTTSYNC_STREAM_API_URL') ?: env('OTTSYNC_API_URL', '')));
+            if ($externalBase !== '') {
+                $endpoint = str_contains($externalBase, '{id}')
+                    ? str_replace('{id}', rawurlencode($cleanId), $externalBase)
+                    : rtrim($externalBase, '/') . '/' . rawurlencode($cleanId);
+
+                try {
+                    $headers = ['Accept' => 'application/json'];
+                    if ($cookies !== '') {
+                        $headers['Cookie'] = $cookies;
+                    }
+                    if (!empty($session?->access_token)) {
+                        $headers['Authorization'] = 'Bearer ' . $session->access_token;
+                    }
+
+                    $response = Http::timeout(8)->connectTimeout(4)->withHeaders($headers)->get($endpoint);
+                    if ($response->successful()) {
+                        $payload = $response->json();
+                        $candidate = is_array($payload)
+                            ? ($payload['url'] ?? $payload['manifest_url'] ?? $payload['stream_url'] ?? null)
+                            : null;
+                        if (is_string($candidate) && trim($candidate) !== '') {
+                            $manifestUrl = trim($candidate);
+                            $source = 'ottsync_external';
+                        }
+                    } else {
+                        Log::warning('OttSyncController::getNetflixToken external HTTP error', [
+                            'title_id' => $cleanId,
+                            'status'   => $response->status(),
+                            'endpoint' => $endpoint,
+                        ]);
+                    }
+                } catch (\Throwable $e) {
+                    Log::warning('OttSyncController::getNetflixToken external request failed: ' . $e->getMessage(), [
+                        'title_id' => $cleanId,
+                    ]);
+                }
+            }
+
+            // 2. Verificar si existe el título ya ingestado localmente en FlixHN (MP4/HLS/DASH On-Net)
+            if ($manifestUrl === null) {
+                try {
+                    if (Schema::hasTable('titles')) {
+                        $titleQuery = Title::query()->where(function ($q) use ($cleanId) {
+                            $q->where('tmdb_id', $cleanId)
+                                ->orWhere('imdb_id', $cleanId);
+                            if (ctype_digit($cleanId)) {
+                                $q->orWhere('id', (int) $cleanId);
+                            }
+                        });
+                        $titleRecord = $titleQuery->first();
+
+                        if ($titleRecord) {
+                            $localPath = $titleRecord->file_path ?: $titleRecord->source_path;
+                            if (is_string($localPath) && $localPath !== '' && is_file($localPath)) {
+                                $manifestUrl = url("/api/stream/title/{$titleRecord->id}");
+                                $source = 'local_onnet';
+                            } elseif (
+                                is_string($titleRecord->stream_path) &&
+                                preg_match('/\.(mpd|m3u8)(\?|$)/i', $titleRecord->stream_path)
+                            ) {
+                                $manifestUrl = trim($titleRecord->stream_path);
+                                $source = 'local_manifest';
+                            }
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    Log::warning('OttSyncController::getNetflixToken local lookup ignored: ' . $e->getMessage());
+                }
+            }
+
+            // 3. Respaldo a la URL normalizada /watch/{id}
+            if ($manifestUrl === null) {
+                $manifestUrl = app(OttSyncService::class)->getWatchUrl($cleanId);
+                $source = 'netflix_watch';
+            }
+
+            // Adjuntar token fresco a la URL cuando corresponde
+            if (
+                (str_contains(strtolower($manifestUrl), 'watch') || str_contains($manifestUrl, '/api/stream/')) &&
+                !preg_match('/[?&]token=/i', $manifestUrl)
+            ) {
+                $glue = str_contains($manifestUrl, '?') ? '&' : '?';
+                $manifestUrl .= "{$glue}token=" . rawurlencode($playbackToken);
+            }
+
+            return response()->json([
+                'success'     => true,
+                'title_id'    => $cleanId,
+                'url'         => $manifestUrl,
+                'token'       => $playbackToken,
+                'expires_at'  => $tokenData['expires_iso'],
+                'source'      => $source,
+                'has_session' => $session !== null || $cookies !== '',
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('OttSyncController::getNetflixToken error: ' . $e->getMessage(), [
+                'title_id' => $cleanId,
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'error'   => 'No se pudo obtener la URL de reproducción.',
+            ], 500);
+        }
     }
 
     public function clearCache(Request $request): JsonResponse

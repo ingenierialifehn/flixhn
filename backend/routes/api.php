@@ -456,6 +456,7 @@ Route::match(['get', 'post'], '/ottsync/search-netflix-internal/{query?}', [OttS
 // Resolución explícita de reproducción (/watch/) solo cuando el usuario solicita reproducir
 Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
+Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetflixToken']);
 
 Route::prefix('v1')->group(function () {
     Route::post('/download', [OttProviderController::class, 'download']);

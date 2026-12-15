@@ -14,19 +14,23 @@ import {
 
 /**
  * Inicializa el reproductor adecuado según la URL del flujo:
- * - `.mpd`  -> DASH mediante dash.js
+ * - `.mpd` (o flujo DASH tokenizado) -> DASH mediante dash.js
  * - `.m3u8` -> HLS mediante hls.js (o soporte nativo en Safari)
  * - Otro    -> MP4 / fuente directa HTML5
  */
-function setupPlayer(videoRef, url, { onError } = {}) {
+function setupPlayer(videoRef, url, { onError, preferDash = false } = {}) {
   const video = videoRef?.current;
   if (!video || !url) {
     return { hls: null, dashPlayer: null };
   }
 
   const normalizedUrl = url.toLowerCase();
-  const isDash = normalizedUrl.includes('.mpd');
-  const isHls = !isDash && normalizedUrl.includes('.m3u8');
+  const isHls = normalizedUrl.includes('.m3u8');
+  const isDirectMedia =
+    normalizedUrl.includes('.mp4') ||
+    normalizedUrl.includes('/api/media/stream') ||
+    normalizedUrl.includes('/api/stream/');
+  const isDash = normalizedUrl.includes('.mpd') || (preferDash && !isHls && !isDirectMedia);
 
   if (isDash && dashjs.MediaPlayer) {
     const dashPlayer = dashjs.MediaPlayer().create();
@@ -75,16 +79,45 @@ function setupPlayer(videoRef, url, { onError } = {}) {
 }
 
 /**
+ * Extrae el identificador de título/Netflix para solicitar un token fresco al backend.
+ */
+function extractTokenTitleId(activeMedia, watchUrl) {
+  if (!activeMedia) return null;
+
+  const directCandidate =
+    activeMedia.netflixId || activeMedia.netflix_id || activeMedia.id || null;
+  if (directCandidate !== null && String(directCandidate).trim() !== '') {
+    return String(directCandidate).trim();
+  }
+
+  if (typeof watchUrl === 'string' && watchUrl.trim() !== '') {
+    const match = watchUrl.match(
+      /(?:netflix\.com\/(?:[^/?#]+\/)?(?:title|watch)\/|[?&]jbv=|netflix:\/\/title\/)(\d+)/i
+    );
+    if (match?.[1]) {
+      return match[1];
+    }
+  }
+
+  return null;
+}
+
+/**
  * OttPlayerModal
  * Reproductor DASH (dash.js), HLS (hls.js) y MP4 directo embebido en el panel admin.
+ * Para contenido OTT/Netflix solicita al backend una URL con token fresco en
+ * `/api/get-netflix-token/{id}` antes de inicializar el reproductor.
  */
-export default function OttPlayerModal({ isOpen, onClose, media }) {
+export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
+  const activeMedia = media || videoData;
   const videoRef = useRef(null);
   const hlsRef = useRef(null);
   const dashPlayerRef = useRef(null);
   const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [errorDetail, setErrorDetail] = useState('');
+  const [loadingToken, setLoadingToken] = useState(false);
+  const [tokenizedUrl, setTokenizedUrl] = useState('');
   const [retrySeed, setRetrySeed] = useState(0);
 
   useEffect(() => {
@@ -97,7 +130,7 @@ export default function OttPlayerModal({ isOpen, onClose, media }) {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
-  const cleanSlug = (media?.title || 'video')
+  const cleanSlug = (activeMedia?.title || 'video')
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -105,32 +138,65 @@ export default function OttPlayerModal({ isOpen, onClose, media }) {
     .replace(/^-+|-+$/g, '');
 
   const rawPath =
-    media?.localFilePath ||
-    media?.filePath ||
-    media?.local_file_path ||
-    media?.file_path ||
-    (media
-      ? `/var/www/html/storage/media/${media.provider || 'netflix'}/${media.unique_id || 'media'}/${cleanSlug}.mp4`
+    activeMedia?.localFilePath ||
+    activeMedia?.filePath ||
+    activeMedia?.local_file_path ||
+    activeMedia?.file_path ||
+    (activeMedia
+      ? `/var/www/html/storage/media/${activeMedia.provider || 'netflix'}/${activeMedia.unique_id || 'media'}/${cleanSlug}.mp4`
       : '');
 
-  const watchUrl = media?.watchUrl || media?.watch_url || '';
+  const watchUrl = activeMedia?.watchUrl || activeMedia?.watch_url || '';
   const streamUrl =
-    media?.streamUrl ||
+    activeMedia?.streamUrl ||
     watchUrl ||
-    (media
-      ? `/api/media/stream?path=${encodeURIComponent(rawPath)}&title=${encodeURIComponent(media.title || 'FlixHN')}`
+    (activeMedia
+      ? `/api/media/stream?path=${encodeURIComponent(rawPath)}&title=${encodeURIComponent(activeMedia.title || 'FlixHN')}`
       : '');
 
-  const videoUrl = media?.url || media?.videoUrl || media?.video_url || streamUrl;
+  const fallbackVideoUrl =
+    activeMedia?.url || activeMedia?.videoUrl || activeMedia?.video_url || streamUrl;
 
-  const lowerVideoUrl = (videoUrl || '').toLowerCase();
-  const isDashMode = Boolean(lowerVideoUrl.includes('.mpd') || media?.streamType === 'dash');
-  const isHlsMode = Boolean(!isDashMode && lowerVideoUrl.includes('.m3u8'));
+  const tokenTitleId = extractTokenTitleId(activeMedia, watchUrl);
+  const isLocalStream =
+    activeMedia?.playbackMode === 'local' ||
+    String(fallbackVideoUrl || '').includes('/api/media/stream');
+
+  const shouldFetchToken = Boolean(
+    tokenTitleId &&
+      !isLocalStream &&
+      (Boolean(videoData?.id) ||
+        String(activeMedia?.provider || '').toLowerCase() === 'netflix' ||
+        Boolean(activeMedia?.netflixId || activeMedia?.netflix_id) ||
+        String(watchUrl || fallbackVideoUrl || '').toLowerCase().includes('netflix') ||
+        String(watchUrl || fallbackVideoUrl || '').toLowerCase().includes('/watch/'))
+  );
+
+  const activeVideoUrl = shouldFetchToken ? tokenizedUrl : fallbackVideoUrl;
+
+  const lowerVideoUrl = (activeVideoUrl || '').toLowerCase();
+  const isHlsMode = Boolean(lowerVideoUrl.includes('.m3u8'));
+  const isDirectStreamUrl = Boolean(
+    lowerVideoUrl.includes('.mp4') ||
+      lowerVideoUrl.includes('/api/media/stream') ||
+      lowerVideoUrl.includes('/api/stream/')
+  );
+  const isDashMode = Boolean(
+    !isHlsMode &&
+      (lowerVideoUrl.includes('.mpd') ||
+        activeMedia?.streamType === 'dash' ||
+        (shouldFetchToken && !isDirectStreamUrl))
+  );
   const isAdaptiveMode = isDashMode || isHlsMode;
 
   const displaySourceUrl = isAdaptiveMode
-    ? videoUrl
-    : media?.url || media?.videoUrl || media?.video_url || media?.streamUrl || watchUrl || rawPath;
+    ? activeVideoUrl || watchUrl || fallbackVideoUrl
+    : activeMedia?.url ||
+      activeMedia?.videoUrl ||
+      activeMedia?.video_url ||
+      activeMedia?.streamUrl ||
+      watchUrl ||
+      rawPath;
 
   useEffect(() => {
     const cleanupPlayers = () => {
@@ -153,35 +219,105 @@ export default function OttPlayerModal({ isOpen, onClose, media }) {
       }
     };
 
-    if (!isOpen || !media || !videoUrl || !videoRef.current) {
+    if (!isOpen || !activeMedia || !videoRef.current) {
       cleanupPlayers();
+      setLoadingToken(false);
+      setTokenizedUrl('');
       return cleanupPlayers;
     }
+
+    let cancelled = false;
+    const controller = new AbortController();
 
     setLoadError(false);
     setErrorDetail('');
     cleanupPlayers();
 
-    const { hls, dashPlayer } = setupPlayer(videoRef, videoUrl, {
-      onError: (detail) => {
-        setErrorDetail(detail);
-        setLoadError(true);
-      },
-    });
+    const mountPlayer = (urlToPlay, preferDash = false) => {
+      if (cancelled || !videoRef.current) return;
+      const { hls, dashPlayer } = setupPlayer(videoRef, urlToPlay, {
+        preferDash,
+        onError: (detail) => {
+          if (cancelled) return;
+          setErrorDetail(detail);
+          setLoadError(true);
+        },
+      });
+      hlsRef.current = hls;
+      dashPlayerRef.current = dashPlayer;
+    };
 
-    hlsRef.current = hls;
-    dashPlayerRef.current = dashPlayer;
+    if (shouldFetchToken && tokenTitleId) {
+      setLoadingToken(true);
+      setTokenizedUrl('');
+
+      const authToken =
+        typeof window !== 'undefined'
+          ? localStorage.getItem('flixhn_token') || localStorage.getItem('token')
+          : null;
+
+      // Pedir al backend que genere una URL con tokens frescos
+      fetch(`/api/get-netflix-token/${encodeURIComponent(tokenTitleId)}`, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
+      })
+        .then(async (response) => {
+          const payload = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            throw new Error(
+              payload?.error ||
+                payload?.message ||
+                `El backend respondió HTTP ${response.status} al solicitar el token.`
+            );
+          }
+          return payload;
+        })
+        .then((data) => {
+          if (cancelled) return;
+          const freshUrl = typeof data?.url === 'string' ? data.url.trim() : '';
+          if (freshUrl) {
+            setTokenizedUrl(freshUrl);
+            setLoadingToken(false);
+            mountPlayer(freshUrl, true);
+          } else {
+            console.error('[OttPlayerModal] No se pudo obtener la URL desde el backend:', data);
+            setLoadingToken(false);
+            setErrorDetail(
+              data?.error || data?.message || 'No se pudo obtener la URL de reproducción con token.'
+            );
+            setLoadError(true);
+          }
+        })
+        .catch((error) => {
+          if (cancelled || error?.name === 'AbortError') return;
+          console.error('[OttPlayerModal] Error solicitando token al backend:', error);
+          setLoadingToken(false);
+          setErrorDetail(
+            error?.message || 'Error al comunicarse con el backend para obtener el token.'
+          );
+          setLoadError(true);
+        });
+    } else if (fallbackVideoUrl) {
+      setLoadingToken(false);
+      mountPlayer(fallbackVideoUrl, activeMedia?.streamType === 'dash');
+    }
 
     return () => {
+      cancelled = true;
+      controller.abort();
       cleanupPlayers();
     };
-  }, [isOpen, media, videoUrl, retrySeed]);
+  }, [isOpen, activeMedia, shouldFetchToken, tokenTitleId, fallbackVideoUrl, retrySeed]);
 
-  if (!isOpen || !media) return null;
+  if (!isOpen || !activeMedia) return null;
 
   const quality =
-    media.quality ||
-    media.quality_available ||
+    activeMedia.quality ||
+    activeMedia.quality_available ||
     (isDashMode ? 'DASH / MPD' : isHlsMode ? 'HLS / M3U8' : '4K HDR On-Net');
 
   const handleCopyPath = () => {
@@ -191,7 +327,7 @@ export default function OttPlayerModal({ isOpen, onClose, media }) {
   };
 
   const handleOpenExternal = () => {
-    window.open(watchUrl || videoUrl, '_blank', 'noopener,noreferrer');
+    window.open(activeVideoUrl || watchUrl || fallbackVideoUrl, '_blank', 'noopener,noreferrer');
   };
 
   const handleRetry = () => {
@@ -235,8 +371,10 @@ export default function OttPlayerModal({ isOpen, onClose, media }) {
 
             <div className="truncate">
               <h2 className="text-sm font-bold text-white truncate flex items-center gap-2">
-                <span>{media.title}</span>
-                {media.year && <span className="text-zinc-400 font-normal text-xs">({media.year})</span>}
+                <span>{activeMedia.title}</span>
+                {activeMedia.year && (
+                  <span className="text-zinc-400 font-normal text-xs">({activeMedia.year})</span>
+                )}
               </h2>
             </div>
           </div>
@@ -274,15 +412,30 @@ export default function OttPlayerModal({ isOpen, onClose, media }) {
             autoPlay
             playsInline
             preload="auto"
-            poster={media.poster || media.poster_url || undefined}
+            poster={activeMedia.poster || activeMedia.poster_url || undefined}
             onError={() => {
               if (!hlsRef.current && !dashPlayerRef.current && videoRef.current?.getAttribute('src')) {
-                setErrorDetail(`No se pudo reproducir el video desde ${videoUrl}.`);
+                setErrorDetail(
+                  `No se pudo reproducir el video desde ${activeVideoUrl || fallbackVideoUrl}.`
+                );
                 setLoadError(true);
               }
             }}
-            className={loadError ? 'hidden' : 'w-full h-full object-contain'}
+            className={loadError || loadingToken ? 'hidden' : 'w-full h-full object-contain'}
           />
+
+          {loadingToken && !loadError && (
+            <div className="text-center p-8 space-y-3 max-w-md">
+              <RefreshCw className="w-10 h-10 text-amber-400 mx-auto animate-spin" />
+              <h3 className="text-sm font-bold text-zinc-200">
+                Obteniendo token de reproducción...
+              </h3>
+              <p className="text-xs text-zinc-400">
+                Solicitando URL fresca al backend para el título{' '}
+                <span className="font-mono text-zinc-200">{tokenTitleId}</span>.
+              </p>
+            </div>
+          )}
 
           {loadError && (
             <div className="text-center p-8 space-y-3 max-w-md">
@@ -389,7 +542,7 @@ export default function OttPlayerModal({ isOpen, onClose, media }) {
             <div>
               <span className="text-zinc-500 block">ID / Origen:</span>
               <span className="font-mono font-medium text-zinc-300">
-                {media.netflixId || media.netflix_id || 'H.264 / AAC 5.1'}
+                {tokenTitleId || activeMedia.netflixId || activeMedia.netflix_id || 'H.264 / AAC 5.1'}
               </span>
             </div>
             <div>
