@@ -460,40 +460,43 @@ Route::get('/ottsync/play/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/ottsync/stream/{netflixId}', [OttSyncController::class, 'play']);
 Route::get('/get-netflix-token/{titleId}', [OttSyncController::class, 'getNetflixToken']);
 Route::get('/get-netflix-token/{title_id}/manifest', function ($title_id) {
-    // Usa curl directamente desde PHP con SSL verificado desactivado
     $ch = curl_init();
-
+    
     $url = "https://ottsync.com/api/v1/stream/" . $title_id;
-
+    
     curl_setopt($ch, CURLOPT_URL, $url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false); // Desactivar verificación SSL
-    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false); // Desactivar verificación de host
+    curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);   // Desactivar verificación de host
     curl_setopt($ch, CURLOPT_TIMEOUT, 30);
     curl_setopt($ch, CURLOPT_USERAGENT, 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36');
-
+    
+    // Opciones adicionales para evitar problemas de TLS
+    curl_setopt($ch, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+    curl_setopt($ch, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_NONE);
+    
     $response = curl_exec($ch);
     $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $error = curl_error($ch);
     curl_close($ch);
-
+    
     if ($http_code === 200 && $response) {
         $data = json_decode($response, true);
-
+        
         if (!$data || !isset($data['url'])) {
             return response()->json(['error' => 'Respuesta inválida de OTTSync'], 500);
         }
-
+        
         $manifest_url = $data['url'];
-        $final_url = strpos($manifest_url, '?') !== false
+        $final_url = strpos($manifest_url, '?') !== false 
             ? $manifest_url . "&token=" . ($data['token'] ?? '')
             : $manifest_url . "?token=" . ($data['token'] ?? '');
-
+            
         return response()->json(['url' => $final_url]);
     }
-
+    
     return response()->json([
-        'error' => 'Error obteniendo datos de OTTSync',
+        'error' => 'Error obteniendo datos de OTTSync', 
         'http_code' => $http_code,
         'curl_error' => $error
     ], 500);
