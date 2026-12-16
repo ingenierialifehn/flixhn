@@ -276,7 +276,8 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
     activeMedia?.playbackMode === 'local' ||
     activeMedia?.source === 'local_flixhn' ||
     String(fallbackVideoUrl || '').includes('/api/media/stream') ||
-    String(fallbackVideoUrl || '').includes('/api/stream/title/');
+    String(fallbackVideoUrl || '').includes('/api/stream/title/') ||
+    String(fallbackVideoUrl || '').includes('/api/streaming/progressive/');
 
   const shouldFetchToken = Boolean(
     titleId &&
@@ -449,18 +450,25 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
   const type = String(streamType || activeMedia?.streamType || '').toLowerCase();
   const effectiveStreamUrl = String(activeVideoUrl || resolvedManifestUrl || '').toLowerCase();
 
-  // Forzar MP4 nativo cuando es fuente local
+  // Verificar si es un stream progresivo (MP4) desde serveProgressive
+  const isProgressive = Boolean(
+    (resolvedManifestUrl && String(resolvedManifestUrl).includes('/api/streaming/progressive/')) ||
+      (effectiveStreamUrl && effectiveStreamUrl.includes('/api/streaming/progressive/'))
+  );
   const isDash =
-    source !== 'local_flixhn' && (effectiveStreamUrl.includes('.mpd') || type === 'dash');
-  const isHls = effectiveStreamUrl.includes('.m3u8') || type === 'hls';
+    !isProgressive &&
+    source !== 'local_flixhn' &&
+    (effectiveStreamUrl.includes('.mpd') || type === 'dash');
+  const isHls = !isProgressive && (effectiveStreamUrl.includes('.m3u8') || type === 'hls');
   const isMp4 = !isDash && !isHls; // Si no es DASH ni HLS, es MP4
 
   const isDashMode = isDash;
   const isHlsMode = isHls;
   const isAdaptiveMode = isDashMode || isHlsMode;
 
-  const mp4Src =
-    source === 'local_flixhn' && titleId
+  const mp4Src = isProgressive
+    ? resolvedManifestUrl || activeVideoUrl
+    : source === 'local_flixhn' && titleId
       ? `/api/stream/title/${encodeURIComponent(titleId)}`
       : resolvedManifestUrl || (titleId ? `/api/stream/title/${encodeURIComponent(titleId)}` : '');
 
@@ -487,7 +495,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
 
   const handleOpenExternal = () => {
     window.open(
-      (isMp4 ? mp4Src : activeVideoUrl) || watchUrl || fallbackVideoUrl,
+      (isProgressive || isMp4 ? mp4Src : activeVideoUrl) || watchUrl || fallbackVideoUrl,
       '_blank',
       'noopener,noreferrer'
     );
@@ -510,8 +518,8 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
     const poster = activeMedia.poster || activeMedia.poster_url || undefined;
     const playerClassName = 'w-full h-full object-contain';
 
-    if (isMp4) {
-      // Usar video tag nativo para MP4
+    if (isProgressive || isMp4) {
+      // Usar video tag nativo para MP4 progresivo
       if (!mp4Src) return null;
       return (
         <video
