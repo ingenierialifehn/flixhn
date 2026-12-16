@@ -390,7 +390,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
                 parsedJson.streamUrl ||
                 parsedJson.stream_url ||
                 parsedJson.manifestUrl ||
-                (resolvedSource === 'local_flixhn'
+                (resolvedSource === 'local_flixhn' || resolvedType === 'mp4'
                   ? `/api/stream/title/${encodeURIComponent(titleId)}`
                   : '')
             ).trim();
@@ -455,12 +455,13 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
     (resolvedManifestUrl && String(resolvedManifestUrl).includes('/api/streaming/progressive/')) ||
       (effectiveStreamUrl && effectiveStreamUrl.includes('/api/streaming/progressive/'))
   );
+  // Forzar MP4 nativo cuando es fuente local
+  const isLocal = source === 'local_flixhn' || type === 'mp4';
   const isDash =
-    !isProgressive &&
-    source !== 'local_flixhn' &&
-    (effectiveStreamUrl.includes('.mpd') || type === 'dash');
-  const isHls = !isProgressive && (effectiveStreamUrl.includes('.m3u8') || type === 'hls');
-  const isMp4 = !isDash && !isHls; // Si no es DASH ni HLS, es MP4
+    !isLocal && !isProgressive && (effectiveStreamUrl.includes('.mpd') || type === 'dash');
+  const isHls =
+    !isLocal && !isProgressive && (effectiveStreamUrl.includes('.m3u8') || type === 'hls');
+  const isMp4 = isLocal || isProgressive || (!isDash && !isHls);
 
   const isDashMode = isDash;
   const isHlsMode = isHls;
@@ -468,7 +469,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
 
   const mp4Src = isProgressive
     ? resolvedManifestUrl || activeVideoUrl
-    : source === 'local_flixhn' && titleId
+    : isLocal && titleId
       ? `/api/stream/title/${encodeURIComponent(titleId)}`
       : resolvedManifestUrl || (titleId ? `/api/stream/title/${encodeURIComponent(titleId)}` : '');
 
@@ -495,7 +496,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
 
   const handleOpenExternal = () => {
     window.open(
-      (isProgressive || isMp4 ? mp4Src : activeVideoUrl) || watchUrl || fallbackVideoUrl,
+      (isMp4 ? mp4Src : activeVideoUrl) || watchUrl || fallbackVideoUrl,
       '_blank',
       'noopener,noreferrer'
     );
@@ -518,12 +519,12 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
     const poster = activeMedia.poster || activeMedia.poster_url || undefined;
     const playerClassName = 'w-full h-full object-contain';
 
-    if (isProgressive || isMp4) {
-      // Usar video tag nativo para MP4 progresivo
+    if (isMp4) {
+      // Usar video tag nativo para MP4 local
       if (!mp4Src) return null;
       return (
         <video
-          key={`${mp4Src}-${retrySeed}`}
+          key={`${manifestUrl || mp4Src}-${retrySeed}`}
           id="flixhn-onnet-player"
           data-path={displaySourceUrl}
           data-watch-url={watchUrl || undefined}
