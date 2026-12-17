@@ -226,7 +226,12 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
   const activeMedia = media || videoData;
   const manifestBlobUrlRef = useRef(null);
   const openedNetflixUrlRef = useRef('');
+  const onCloseRef = useRef(onClose);
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
   const [loadError, setLoadError] = useState(false);
   const [errorDetail, setErrorDetail] = useState('');
   const [loadingToken, setLoadingToken] = useState(false);
@@ -408,15 +413,6 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
               setSourceType(resolvedSource);
               setStreamType(resolvedType);
               setLoadingToken(false);
-
-              // Si es Netflix Watch, abrir inmediatamente en nueva ventana
-              if (
-                resolvedSource === 'netflix_watch' ||
-                directUrl.toLowerCase().includes('netflix.com/watch')
-              ) {
-                openedNetflixUrlRef.current = directUrl;
-                window.open(directUrl, '_blank', 'noopener,noreferrer');
-              }
               return;
             }
 
@@ -444,14 +440,6 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
             setManifestUrl(resolvedUrl);
             setTokenizedUrl(resolvedUrl);
             setLoadingToken(false);
-
-            if (
-              resolvedSource === 'netflix_watch' ||
-              resolvedUrl.toLowerCase().includes('netflix.com/watch')
-            ) {
-              openedNetflixUrlRef.current = resolvedUrl;
-              window.open(resolvedUrl, '_blank', 'noopener,noreferrer');
-            }
             return;
           }
 
@@ -519,15 +507,43 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
     (effectiveStreamUrl.includes('.m3u8') || type === 'hls');
   const isMp4 = !isNetflixWatch && (isLocal || isProgressive || (!isDash && !isHls));
 
-  // Opción A para Netflix Watch: abrir en nueva ventana (una sola vez por URL)
+  // Opción A para Netflix Watch: abrir en nueva pestaña (una sola vez por URL) y cerrar el modal tras 2 segundos
   useEffect(() => {
-    if (!isOpen || !activeMedia || loadingToken || loadError) return;
-    if (!isNetflixWatch || !resolvedManifestUrl) return;
-    if (openedNetflixUrlRef.current === resolvedManifestUrl) return;
+    if (!isOpen || !activeMedia || loadingToken || loadError) return undefined;
 
-    openedNetflixUrlRef.current = resolvedManifestUrl;
-    window.open(resolvedManifestUrl, '_blank', 'noopener,noreferrer');
-  }, [isOpen, activeMedia, loadingToken, loadError, isNetflixWatch, resolvedManifestUrl, retrySeed]);
+    const targetUrl = resolvedManifestUrl || manifestUrl;
+    const isNetflixSource = sourceType === 'netflix_watch' || isNetflixWatch;
+
+    if (
+      isNetflixSource &&
+      targetUrl &&
+      !openedNetflixUrlRef.current?.includes(targetUrl)
+    ) {
+      openedNetflixUrlRef.current = targetUrl;
+
+      // Abrir en nueva pestaña
+      window.open(targetUrl, '_blank', 'noopener,noreferrer');
+
+      // Cerrar el modal automáticamente después de 2 segundos
+      const timer = setTimeout(() => {
+        onCloseRef.current?.();
+      }, 2000);
+
+      return () => clearTimeout(timer);
+    }
+
+    return undefined;
+  }, [
+    isOpen,
+    activeMedia,
+    loadingToken,
+    loadError,
+    sourceType,
+    isNetflixWatch,
+    manifestUrl,
+    resolvedManifestUrl,
+    retrySeed,
+  ]);
 
   if (!isOpen || !activeMedia) return null;
 
