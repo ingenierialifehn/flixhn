@@ -217,13 +217,15 @@ function extractTokenTitleId(activeMedia, watchUrl) {
 
 /**
  * OttPlayerModal
- * Reproductor MP4 nativo (HTML5), DASH (Shaka Player) y HLS (HLS.js) embebido en el panel admin.
+ * Reproductor Netflix Watch (nueva ventana / iframe), MP4 nativo (HTML5), DASH (Shaka Player)
+ * y HLS (HLS.js) embebido en el panel admin.
  * Para contenido OTT/Netflix consulta `/api/get-netflix-token/{id}/manifest` y selecciona
- * automáticamente MP4 nativo cuando la fuente es `local_flixhn`, o Shaka/HLS para manifiestos adaptativos.
+ * automáticamente el modo según la respuesta de la API (`netflix_watch`, `local_flixhn`, DASH o HLS).
  */
 export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
   const activeMedia = media || videoData;
   const manifestBlobUrlRef = useRef(null);
+  const openedNetflixUrlRef = useRef('');
   const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [errorDetail, setErrorDetail] = useState('');
@@ -231,7 +233,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
   const [manifestUrl, setManifestUrl] = useState('');
   const [tokenizedUrl, setTokenizedUrl] = useState('');
   const [streamType, setStreamType] = useState('');
-  const [streamSource, setStreamSource] = useState('');
+  const [sourceType, setSourceType] = useState('');
   const [retrySeed, setRetrySeed] = useState(0);
 
   useEffect(() => {
@@ -301,11 +303,12 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
 
     if (!isOpen || !activeMedia) {
       revokeBlobUrl();
+      openedNetflixUrlRef.current = '';
       setLoadingToken(false);
       setManifestUrl('');
       setTokenizedUrl('');
       setStreamType('');
-      setStreamSource('');
+      setSourceType('');
       return revokeBlobUrl;
     }
 
@@ -314,6 +317,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
 
     setLoadError(false);
     setErrorDetail('');
+    openedNetflixUrlRef.current = '';
     revokeBlobUrl();
 
     if (shouldFetchToken && titleId) {
@@ -321,7 +325,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
       setManifestUrl('');
       setTokenizedUrl('');
       setStreamType('');
-      setStreamSource('');
+      setSourceType('');
 
       const authToken =
         typeof window !== 'undefined'
@@ -381,13 +385,49 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
           }
 
           if (parsedJson && typeof parsedJson === 'object') {
-            const resolvedSource = String(parsedJson.source || activeMedia?.source || '').trim();
+            if (parsedJson.success === false) {
+              throw new Error(
+                parsedJson.error ||
+                  parsedJson.message ||
+                  'El backend no devolvió una URL de reproducción válida.'
+              );
+            }
+
+            // Si la API devuelve una URL directa (p. ej. { success: true, url, source: "netflix_watch" })
+            if (parsedJson.url) {
+              const directUrl = String(parsedJson.url).trim();
+              const resolvedSource = String(
+                parsedJson.source || activeMedia?.source || 'unknown'
+              ).trim();
+              const resolvedType = String(parsedJson.type || activeMedia?.streamType || '')
+                .trim()
+                .toLowerCase();
+
+              setManifestUrl(directUrl);
+              setTokenizedUrl(directUrl);
+              setSourceType(resolvedSource);
+              setStreamType(resolvedType);
+              setLoadingToken(false);
+
+              // Si es Netflix Watch, abrir inmediatamente en nueva ventana
+              if (
+                resolvedSource === 'netflix_watch' ||
+                directUrl.toLowerCase().includes('netflix.com/watch')
+              ) {
+                openedNetflixUrlRef.current = directUrl;
+                window.open(directUrl, '_blank', 'noopener,noreferrer');
+              }
+              return;
+            }
+
+            const resolvedSource = String(
+              parsedJson.source || activeMedia?.source || 'unknown'
+            ).trim();
             const resolvedType = String(parsedJson.type || activeMedia?.streamType || '')
               .trim()
               .toLowerCase();
             const resolvedUrl = String(
-              parsedJson.url ||
-                parsedJson.streamUrl ||
+              parsedJson.streamUrl ||
                 parsedJson.stream_url ||
                 parsedJson.manifestUrl ||
                 (resolvedSource === 'local_flixhn' || resolvedType === 'mp4'
@@ -399,11 +439,19 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
               throw new Error('El backend no devolvió una URL de reproducción válida.');
             }
 
-            setStreamSource(resolvedSource);
+            setSourceType(resolvedSource);
             setStreamType(resolvedType);
             setManifestUrl(resolvedUrl);
             setTokenizedUrl(resolvedUrl);
             setLoadingToken(false);
+
+            if (
+              resolvedSource === 'netflix_watch' ||
+              resolvedUrl.toLowerCase().includes('netflix.com/watch')
+            ) {
+              openedNetflixUrlRef.current = resolvedUrl;
+              window.open(resolvedUrl, '_blank', 'noopener,noreferrer');
+            }
             return;
           }
 
@@ -412,7 +460,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
           const blobUrl = URL.createObjectURL(blob);
           manifestBlobUrlRef.current = blobUrl;
 
-          setStreamSource('dash_manifest');
+          setSourceType('dash_manifest');
           setStreamType('dash');
           setManifestUrl(blobUrl);
           setTokenizedUrl(manifestEndpoint);
@@ -429,7 +477,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
         });
     } else {
       setLoadingToken(false);
-      setStreamSource(String(activeMedia?.source || ''));
+      setSourceType(String(activeMedia?.source || ''));
       setStreamType(String(activeMedia?.streamType || '').toLowerCase());
       setManifestUrl(fallbackVideoUrl || '');
       setTokenizedUrl(fallbackVideoUrl || '');
@@ -442,11 +490,9 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
     };
   }, [isOpen, activeMedia, shouldFetchToken, titleId, fallbackVideoUrl, retrySeed]);
 
-  if (!isOpen || !activeMedia) return null;
-
   const resolvedManifestUrl = shouldFetchToken ? manifestUrl : fallbackVideoUrl;
   const activeVideoUrl = shouldFetchToken ? tokenizedUrl || manifestUrl : fallbackVideoUrl;
-  const source = streamSource || activeMedia?.source || '';
+  const source = sourceType || activeMedia?.source || '';
   const type = String(streamType || activeMedia?.streamType || '').toLowerCase();
   const effectiveStreamUrl = String(activeVideoUrl || resolvedManifestUrl || '').toLowerCase();
 
@@ -455,13 +501,35 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
     (resolvedManifestUrl && String(resolvedManifestUrl).includes('/api/streaming/progressive/')) ||
       (effectiveStreamUrl && effectiveStreamUrl.includes('/api/streaming/progressive/'))
   );
-  // Forzar MP4 nativo cuando es fuente local
-  const isLocal = source === 'local_flixhn' || type === 'mp4';
+
+  // Detectar tipo de stream basado en la respuesta de la API
+  const isNetflixWatch =
+    source === 'netflix_watch' ||
+    String(resolvedManifestUrl || '').toLowerCase().includes('netflix.com/watch');
+  const isLocal = !isNetflixWatch && (source === 'local_flixhn' || type === 'mp4');
   const isDash =
-    !isLocal && !isProgressive && (effectiveStreamUrl.includes('.mpd') || type === 'dash');
+    !isNetflixWatch &&
+    !isLocal &&
+    !isProgressive &&
+    (effectiveStreamUrl.includes('.mpd') || type === 'dash');
   const isHls =
-    !isLocal && !isProgressive && (effectiveStreamUrl.includes('.m3u8') || type === 'hls');
-  const isMp4 = isLocal || isProgressive || (!isDash && !isHls);
+    !isNetflixWatch &&
+    !isLocal &&
+    !isProgressive &&
+    (effectiveStreamUrl.includes('.m3u8') || type === 'hls');
+  const isMp4 = !isNetflixWatch && (isLocal || isProgressive || (!isDash && !isHls));
+
+  // Opción A para Netflix Watch: abrir en nueva ventana (una sola vez por URL)
+  useEffect(() => {
+    if (!isOpen || !activeMedia || loadingToken || loadError) return;
+    if (!isNetflixWatch || !resolvedManifestUrl) return;
+    if (openedNetflixUrlRef.current === resolvedManifestUrl) return;
+
+    openedNetflixUrlRef.current = resolvedManifestUrl;
+    window.open(resolvedManifestUrl, '_blank', 'noopener,noreferrer');
+  }, [isOpen, activeMedia, loadingToken, loadError, isNetflixWatch, resolvedManifestUrl, retrySeed]);
+
+  if (!isOpen || !activeMedia) return null;
 
   const isDashMode = isDash;
   const isHlsMode = isHls;
@@ -473,20 +541,28 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
       ? `/api/stream/title/${encodeURIComponent(titleId)}`
       : resolvedManifestUrl || (titleId ? `/api/stream/title/${encodeURIComponent(titleId)}` : '');
 
-  const displaySourceUrl = isAdaptiveMode
-    ? activeVideoUrl || watchUrl || fallbackVideoUrl
-    : mp4Src ||
-      activeMedia?.url ||
-      activeMedia?.videoUrl ||
-      activeMedia?.video_url ||
-      activeMedia?.streamUrl ||
-      watchUrl ||
-      rawPath;
+  const displaySourceUrl = isNetflixWatch
+    ? resolvedManifestUrl || activeVideoUrl || watchUrl || fallbackVideoUrl
+    : isAdaptiveMode
+      ? activeVideoUrl || watchUrl || fallbackVideoUrl
+      : mp4Src ||
+        activeMedia?.url ||
+        activeMedia?.videoUrl ||
+        activeMedia?.video_url ||
+        activeMedia?.streamUrl ||
+        watchUrl ||
+        rawPath;
 
   const quality =
     activeMedia.quality ||
     activeMedia.quality_available ||
-    (isDashMode ? 'DASH / MPD' : isHlsMode ? 'HLS / M3U8' : '4K HDR On-Net');
+    (isNetflixWatch
+      ? 'Netflix Watch'
+      : isDashMode
+        ? 'DASH / MPD'
+        : isHlsMode
+          ? 'HLS / M3U8'
+          : '4K HDR On-Net');
 
   const handleCopyPath = () => {
     navigator.clipboard.writeText(displaySourceUrl);
@@ -495,14 +571,14 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
   };
 
   const handleOpenExternal = () => {
-    window.open(
-      (isMp4 ? mp4Src : activeVideoUrl) || watchUrl || fallbackVideoUrl,
-      '_blank',
-      'noopener,noreferrer'
-    );
+    const targetUrl = isNetflixWatch
+      ? resolvedManifestUrl || activeVideoUrl || watchUrl || fallbackVideoUrl
+      : (isMp4 ? mp4Src : activeVideoUrl) || watchUrl || fallbackVideoUrl;
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
   };
 
   const handleRetry = () => {
+    openedNetflixUrlRef.current = '';
     setLoadError(false);
     setErrorDetail('');
     setRetrySeed((s) => s + 1);
@@ -519,7 +595,23 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
     const poster = activeMedia.poster || activeMedia.poster_url || undefined;
     const playerClassName = 'w-full h-full object-contain';
 
-    if (isMp4) {
+    // Si es Netflix Watch, abrir en nueva ventana (via efecto/API) y mostrar iframe de respaldo
+    if (isNetflixWatch) {
+      if (!resolvedManifestUrl) return null;
+      return (
+        <iframe
+          key={`${resolvedManifestUrl}-${retrySeed}`}
+          src={resolvedManifestUrl}
+          title={activeMedia.title || 'Netflix Watch'}
+          width="100%"
+          height="100%"
+          frameBorder="0"
+          allow="autoplay; encrypted-media; fullscreen"
+          allowFullScreen
+          className={playerClassName}
+        />
+      );
+    } else if (isLocal || isMp4) {
       // Usar video tag nativo para MP4 local
       if (!mp4Src) return null;
       return (
@@ -588,7 +680,12 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
         {/* Cabecera Superior del Reproductor */}
         <div className="flex items-center justify-between px-5 py-3.5 bg-gradient-to-r from-[#141b2d] to-[#0f172a] border-b border-zinc-800">
           <div className="flex items-center gap-3 min-w-0">
-            {isDashMode ? (
+            {isNetflixWatch ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-red-600/20 text-red-400 border border-red-500/40 shrink-0">
+                <ExternalLink className="w-3 h-3" />
+                ▶ Netflix Watch
+              </span>
+            ) : isDashMode ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500/20 text-amber-400 border border-amber-500/40 shrink-0">
                 <Radio className="w-3 h-3 animate-pulse" />
                 ▶ Reproductor DASH
@@ -662,11 +759,13 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
             <div className="text-center p-8 space-y-3 max-w-md">
               <Film className="w-12 h-12 text-zinc-600 mx-auto" />
               <h3 className="text-sm font-bold text-zinc-200">
-                {isDashMode
-                  ? 'Flujo DASH (.mpd) no disponible directamente en el navegador'
-                  : isHlsMode
-                    ? 'Flujo HLS (.m3u8) no disponible directamente en el navegador'
-                    : 'Archivo en Buffer perimetral On-Net'}
+                {isNetflixWatch
+                  ? 'Reproducción externa en Netflix Watch'
+                  : isDashMode
+                    ? 'Flujo DASH (.mpd) no disponible directamente en el navegador'
+                    : isHlsMode
+                      ? 'Flujo HLS (.m3u8) no disponible directamente en el navegador'
+                      : 'Archivo en Buffer perimetral On-Net'}
               </h3>
               <p className="text-xs text-zinc-400">
                 {errorDetail || 'El archivo físico local está siendo aprovisionado en el almacenamiento perimetral.'}
@@ -697,7 +796,9 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
         <div className="p-4 bg-[#0a0f1d] border-t border-zinc-800 space-y-3 text-xs">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-zinc-400 min-w-0">
-              {isDashMode ? (
+              {isNetflixWatch ? (
+                <ExternalLink className="w-4 h-4 text-red-400 shrink-0" />
+              ) : isDashMode ? (
                 <Radio className="w-4 h-4 text-amber-400 shrink-0" />
               ) : isHlsMode ? (
                 <Radio className="w-4 h-4 text-red-400 shrink-0" />
@@ -705,11 +806,13 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
                 <HardDrive className="w-4 h-4 text-sky-400 shrink-0" />
               )}
               <span className="font-semibold text-zinc-300 shrink-0">
-                {isDashMode
-                  ? 'Manifiesto DASH (.mpd):'
-                  : isHlsMode
-                    ? 'Manifiesto HLS (.m3u8):'
-                    : 'Ruta Física On-Net:'}
+                {isNetflixWatch
+                  ? 'URL Netflix Watch:'
+                  : isDashMode
+                    ? 'Manifiesto DASH (.mpd):'
+                    : isHlsMode
+                      ? 'Manifiesto HLS (.m3u8):'
+                      : 'Ruta Física On-Net:'}
               </span>
               <code
                 data-path={displaySourceUrl}
@@ -733,7 +836,7 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
               ) : (
                 <>
                   <Copy className="w-3.5 h-3.5 text-zinc-400" />
-                  <span>{isAdaptiveMode ? 'Copiar URL' : 'Copiar Ruta'}</span>
+                  <span>{isNetflixWatch || isAdaptiveMode ? 'Copiar URL' : 'Copiar Ruta'}</span>
                 </>
               )}
             </button>
@@ -743,21 +846,25 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
             <div>
               <span className="text-zinc-500 block">Protocolo:</span>
               <span className="font-mono font-medium text-zinc-300">
-                {isDashMode
-                  ? 'Shaka Player (DASH / mpd)'
-                  : isHlsMode
-                    ? 'HLS.js (MSE / m3u8)'
-                    : 'HTTP 206 Partial Content'}
+                {isNetflixWatch
+                  ? 'Netflix Watch (Externo / Iframe)'
+                  : isDashMode
+                    ? 'Shaka Player (DASH / mpd)'
+                    : isHlsMode
+                      ? 'HLS.js (MSE / m3u8)'
+                      : 'HTTP 206 Partial Content'}
               </span>
             </div>
             <div>
               <span className="text-zinc-500 block">Entrega:</span>
               <span className="font-mono font-medium text-emerald-400">
-                {isDashMode
-                  ? 'Manifiesto DASH Adaptativo'
-                  : isHlsMode
-                    ? 'Manifiesto HLS Adaptativo'
-                    : 'Nodo Perimetral ISP'}
+                {isNetflixWatch
+                  ? 'URL Directa Netflix'
+                  : isDashMode
+                    ? 'Manifiesto DASH Adaptativo'
+                    : isHlsMode
+                      ? 'Manifiesto HLS Adaptativo'
+                      : 'Nodo Perimetral ISP'}
               </span>
             </div>
             <div>
@@ -769,11 +876,13 @@ export default function OttPlayerModal({ isOpen, onClose, media, videoData }) {
             <div>
               <span className="text-zinc-500 block">Motor:</span>
               <span className="font-mono font-medium text-sky-400">
-                {isDashMode
-                  ? 'FlixHN Shaka DASH'
-                  : isHlsMode
-                    ? 'FlixHN HLS Player'
-                    : 'HTML5 Native MP4'}
+                {isNetflixWatch
+                  ? 'Netflix Web Player'
+                  : isDashMode
+                    ? 'FlixHN Shaka DASH'
+                    : isHlsMode
+                      ? 'FlixHN HLS Player'
+                      : 'HTML5 Native MP4'}
               </span>
             </div>
           </div>
